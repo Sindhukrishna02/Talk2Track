@@ -9,9 +9,11 @@ import jwt
 from livekit import api as livekit_api
 from livekit.api.twirp_client import ServerError as LiveKitServerError
 from postgrest.exceptions import APIError as PostgrestAPIError
+from supabase_auth.errors import AuthApiError, AuthRetryableError
 
 from app import (
     _is_masked_or_placeholder,
+    _require_authenticated_user,
     _sign_livekit_jwt_with_clock_offset,
     app,
 )
@@ -494,6 +496,63 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
             resp = await self.client.get("/api/supabase-health")
         self.assertEqual(resp.status_code, 503)
         self.assertNotIn("secret connection string leaked", resp.json()["detail"])
+
+    def test_require_authenticated_user_handles_expired_jwt_and_transient_retry(self):
+        fake_user = SimpleNamespace(
+            id="user-1",
+            email="host@example.com",
+            user_metadata={"full_name": "Host User"},
+        )
+
+        # 1) Expired / invalid JWT raises HTTP 401 cleanly
+        expired_client = MagicMock()
+        expired_client.auth.get_user.side_effect = AuthApiError("invalid JWT", 401, None)
+        with patch("app.supabase", expired_client):
+            from fastapi import HTTPException
+
+            with self.assertRaises(HTTPException) as ctx:
+                _require_authenticated_user("Bearer expired-tok")
+            self.assertEqual(ctx.exception.status_code, 401)
+            self.assertIn("expired or is invalid", str(ctx.exception.detail).lower())
+
+        # 2) Transient keepalive drop recovers via single fresh-client retry
+        flaky_client = MagicMock()
+        flaky_client.auth.get_user.side_effect = AuthRetryableError("connection reset", 0)
+        fresh_client = MagicMock()
+        fresh_client.auth.get_user.return_value = SimpleNamespace(user=fake_user)
+
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", flaky_client),
+            patch("app.create_client", return_value=fresh_client) as mock_create,
+        ):
+            tok, uid, meta = _require_authenticated_user("Bearer valid-tok")
+        self.assertEqual(tok, "valid-tok")
+        self.assertEqual(uid, "user-1")
+        self.assertEqual(meta["email"], "host@example.com")
+        mock_create.assert_called_once()
+
+        # 3) Persistent transient outage returns HTTP 503 instead of fake 401
+        broken_retry_client = MagicMock()
+        broken_retry_client.auth.get_user.side_effect = AuthRetryableError("timeout", 0)
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", flaky_client),
+            patch("app.create_client", return_value=broken_retry_client),
+        ):
+            from fastapi import HTTPException
+
+            with self.assertRaises(HTTPException) as ctx_503:
+                _require_authenticated_user("Bearer valid-tok")
+            self.assertEqual(ctx_503.exception.status_code, 503)
 
 
 if __name__ == "__main__":

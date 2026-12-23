@@ -7,6 +7,10 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, Copy, Pencil, Plus, RefreshCw, Trash2, Video } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
+  fetchWithFreshAuth,
+  type SupabaseAuthClientLike,
+} from "@/lib/supabase/session";
+import {
   buildWorkspaceWritePayload,
   type WorkspaceFieldSpec,
 } from "@/lib/workspacePayload";
@@ -351,35 +355,33 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
     ).replace(/\/$/, "");
 
     try {
-      const [{ data: userData, error: userError }, { data: sessionData, error: sessionError }] =
-        await Promise.all([
-          supabase.auth.getUser(),
-          supabase.auth.getSession(),
-        ]);
+      const { response } = await fetchWithFreshAuth(
+        supabase as unknown as SupabaseAuthClientLike,
+        `${apiUrl}/api/video-rooms`,
+        (accessToken) => ({
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            title: trimmedTitle,
+            description: videoDescription.trim(),
+            waiting_room_enabled: waitingRoom,
+            participant_chat_enabled: participantChat,
+          }),
+        })
+      );
 
-      if (
-        userError ||
-        !userData.user ||
-        sessionError ||
-        !sessionData.session?.access_token
-      ) {
+      if (!response) {
         router.replace("/login?next=/meetings");
         return;
       }
 
-      const response = await fetch(`${apiUrl}/api/video-rooms`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${sessionData.session.access_token}`,
-        },
-        body: JSON.stringify({
-          title: trimmedTitle,
-          description: videoDescription.trim(),
-          waiting_room_enabled: waitingRoom,
-          participant_chat_enabled: participantChat,
-        }),
-      });
+      if (response.status === 401) {
+        router.replace("/login?next=/meetings");
+        throw new Error("Your session expired. Please sign in again.");
+      }
 
       const result = await response.json().catch(() => null);
 

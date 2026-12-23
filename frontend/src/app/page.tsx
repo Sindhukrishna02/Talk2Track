@@ -6,6 +6,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import {
+  fetchWithFreshAuth,
+  type SupabaseAuthClientLike,
+} from "@/lib/supabase/session";
+import {
   getNotificationsStatus,
   listNotifications,
   markAllNotificationsRead,
@@ -393,31 +397,37 @@ export default function Home() {
     setCreatingRoom(true);
     setErrorBanner("");
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session?.access_token) {
-        router.push("/login?next=/meetings");
-        return;
-      }
-
       const apiUrl = (
         process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
       ).replace(/\/$/, "");
 
-      const res = await fetch(`${apiUrl}/api/video-rooms`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          title: meetingTitle.trim(),
-          description: "",
-          waiting_room_enabled: true,
-          allow_participant_chat: true,
-        }),
-      });
+      const { response: res } = await fetchWithFreshAuth(
+        supabase as unknown as SupabaseAuthClientLike,
+        `${apiUrl}/api/video-rooms`,
+        (accessToken) => ({
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            title: meetingTitle.trim(),
+            description: "",
+            waiting_room_enabled: true,
+            participant_chat_enabled: true,
+          }),
+        })
+      );
+
+      if (!res) {
+        router.push("/login?next=/meetings");
+        return;
+      }
+
+      if (res.status === 401) {
+        router.push("/login?next=/meetings");
+        throw new Error("Your session expired. Please sign in again.");
+      }
 
       const body = await res.json().catch(() => null);
       if (!res.ok) {

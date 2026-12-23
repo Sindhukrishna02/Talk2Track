@@ -85,6 +85,10 @@ import {
   VideoRoomInviteInfo,
 } from "@/lib/api";
 import { createClient } from "@/lib/supabase/client";
+import {
+  getValidAccessToken,
+  type SupabaseAuthClientLike,
+} from "@/lib/supabase/session";
 import { formatDuration } from "@/lib/voice";
 
 type Phase =
@@ -169,21 +173,15 @@ export default function VideoMeetingRoom({ inviteCode }: { inviteCode: string })
   }, []);
 
   const getFreshAccessToken = useCallback(async (): Promise<string | null> => {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const session = sessionData.session;
-    const expiresAtMs = (session?.expires_at || 0) * 1000;
-    if (session?.access_token && (!expiresAtMs || expiresAtMs > Date.now() + 30000)) {
-      return session.access_token;
-    }
-
-    const [{ data: userData, error: userErr }, { data: refreshed }] =
-      await Promise.all([supabase.auth.getUser(), supabase.auth.refreshSession()]);
-    const nextToken = refreshed.session?.access_token;
-    if (userErr || !userData.user || !nextToken) {
+    const token = await getValidAccessToken(
+      supabase as unknown as SupabaseAuthClientLike,
+      { minValiditySeconds: 30 }
+    );
+    if (!token) {
       router.replace(`/login?next=${encodeURIComponent(`/join/${inviteCode}`)}`);
       return null;
     }
-    return nextToken;
+    return token;
   }, [inviteCode, router, supabase]);
 
   // Initial invite validation

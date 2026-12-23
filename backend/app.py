@@ -67,6 +67,7 @@ from livekit import api as livekit_api
 from livekit.api.twirp_client import ServerError as LiveKitServerError
 from postgrest.exceptions import APIError as PostgrestAPIError
 from supabase import create_client
+from supabase_auth.errors import AuthApiError, AuthRetryableError
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -187,13 +188,67 @@ class ExecutiveReportRequest(BaseModel):
     project_id: str | None = Field(default=None, max_length=100)
 
 
+def _verify_supabase_jwt(token: str):
+    if supabase is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase credentials are missing on the backend.",
+        )
+
+    try:
+        return supabase.auth.get_user(token)
+    except AuthApiError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired or is invalid. Please sign in again.",
+        ) from exc
+    except (AuthRetryableError, httpx.HTTPError, RuntimeError) as exc:
+        logger.warning(
+            "Transient error verifying Supabase session (%s); retrying with fresh client",
+            type(exc).__name__,
+        )
+        supabase_url = (os.getenv("SUPABASE_URL") or "").strip()
+        supabase_key = (os.getenv("SUPABASE_KEY") or "").strip()
+        if supabase_url and supabase_key:
+            try:
+                fresh_client = create_client(supabase_url, supabase_key)
+                return fresh_client.auth.get_user(token)
+            except AuthApiError as retry_auth_exc:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Your session has expired or is invalid. Please sign in again.",
+                ) from retry_auth_exc
+            except (AuthRetryableError, httpx.HTTPError, RuntimeError) as retry_net_exc:
+                logger.warning(
+                    "Supabase auth verification retry failed (%s)",
+                    type(retry_net_exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Temporary error reaching Supabase authentication service. Please try again.",
+                ) from retry_net_exc
+            except Exception as retry_exc:
+                logger.warning(
+                    "Unexpected Supabase auth verification retry error (%s)",
+                    type(retry_exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail="Unable to verify user session with Supabase.",
+                ) from retry_exc
+
+        raise HTTPException(
+            status_code=503,
+            detail="Temporary error reaching Supabase authentication service. Please try again.",
+        ) from exc
+
+
 def _require_authenticated_user(authorization: str | None) -> tuple[str, str, dict[str, Any]]:
     if supabase is None:
         raise HTTPException(
             status_code=503,
             detail="Supabase credentials are missing on the backend.",
         )
-    
 
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(
@@ -209,7 +264,7 @@ def _require_authenticated_user(authorization: str | None) -> tuple[str, str, di
         )
 
     try:
-        user_response = supabase.auth.get_user(token)
+        user_response = _verify_supabase_jwt(token)
         if not user_response or not user_response.user:
             raise HTTPException(status_code=401, detail="Invalid or expired user session.")
         user = user_response.user
@@ -220,6 +275,7 @@ def _require_authenticated_user(authorization: str | None) -> tuple[str, str, di
     except HTTPException:
         raise
     except Exception as exc:
+        logger.warning("Unexpected error in _require_authenticated_user (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=401,
             detail="Unable to verify user session with Supabase.",
