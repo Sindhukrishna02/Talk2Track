@@ -53,6 +53,7 @@ import asyncio
 import errno
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -220,17 +221,119 @@ def _is_connection_failure(exc: BaseException) -> bool:
     return isinstance(exc, AuthRetryableError) and getattr(exc, "status", None) == 0
 
 
+def _sanitize_diagnostic_text(value: Any, max_len: int = 160) -> str | None:
+    """Redact credentials, tokens, headers, and URLs from diagnostic text."""
+    if value is None:
+        return None
+    try:
+        text = " ".join(str(value).split())
+    except Exception:
+        return "<unprintable>"
+    if not text:
+        return None
+
+    text = re.sub(
+        r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?",
+        "[REDACTED_JWT]",
+        text,
+    )
+    text = re.sub(r"(?i)\bBearer\s+[^\s'\"},\]]+", "Bearer [REDACTED]", text)
+    text = re.sub(
+        r"\b(?:sb_(?:publishable|secret)_[A-Za-z0-9_-]+|sbp_[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{16,})\b",
+        "[REDACTED_KEY]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)(?:[A-Za-z0-9_-]*?(?:apikey|api_key|api-key|authorization|secret|token|password|credential|signature))(['\"]?\s*[:=]\s*['\"]?)(?:(?:Bearer|Basic)\s+)?[^\s,;'\"},\]]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)(?:https?|wss?)://[^\s'\"]+", "[REDACTED_URL]", text)
+
+    env_secrets: list[str] = []
+    for env_name in (
+        "SUPABASE_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_URL",
+        "LIVEKIT_API_SECRET",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_URL",
+        "GEMINI_API_KEY",
+        "EGRESS_S3_SECRET",
+        "EGRESS_S3_ACCESS_KEY",
+        "EGRESS_S3_ENDPOINT",
+        "RESEND_API_KEY",
+    ):
+        secret_val = (os.getenv(env_name) or "").strip()
+        if len(secret_val) >= 8:
+            env_secrets.append(secret_val)
+            try:
+                parsed_host = urlparse(secret_val).hostname
+            except ValueError:
+                parsed_host = None
+            if parsed_host and len(parsed_host) >= 8:
+                env_secrets.append(parsed_host)
+
+    for secret_val in sorted(set(env_secrets), key=len, reverse=True):
+        text = text.replace(secret_val, "[REDACTED]")
+    text = text.replace('"', "'")
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text or None
+
+
+def _parse_http_status_from_api_code(raw_code: Any) -> int | None:
+    """Return HTTP status only for 3-digit HTTP codes, excluding SQLSTATE/PostgREST codes."""
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 100 <= raw_code <= 599:
+        return raw_code
+    if isinstance(raw_code, str):
+        cleaned = raw_code.strip()
+        if len(cleaned) == 3 and cleaned.isdigit():
+            val = int(cleaned)
+            if 100 <= val <= 599:
+                return val
+    return None
+
+
 def _classify_transport_error(exc: BaseException) -> str:
-    """Produce a safe, secret-free diagnostic summary for transport/connection errors."""
+    """Produce a safe, secret-free diagnostic summary for transport/API errors."""
     chain: list[str] = []
     seen: set[int] = set()
     cur: BaseException | None = exc
     category = "unknown"
     err_no: int | None = None
+    http_status: Any = getattr(exc, "status", None)
+    if http_status is None:
+        http_status = getattr(exc, "status_code", None)
+    api_code: str | None = None
+    api_message: str | None = None
+    api_details: str | None = None
+    api_hint: str | None = None
 
     while cur is not None and id(cur) not in seen and len(chain) < 6:
         seen.add(id(cur))
         chain.append(type(cur).__name__)
+
+        if isinstance(cur, PostgrestAPIError):
+            if category == "unknown":
+                category = "postgrest_api"
+            raw_code = getattr(cur, "code", None)
+            if api_code is None and raw_code is not None:
+                api_code = _sanitize_diagnostic_text(raw_code, max_len=48)
+            if http_status is None:
+                cur_status = getattr(cur, "status", None)
+                if cur_status is None:
+                    cur_status = getattr(cur, "status_code", None)
+                if cur_status is not None:
+                    http_status = cur_status
+                else:
+                    http_status = _parse_http_status_from_api_code(raw_code)
+            if api_message is None:
+                api_message = _sanitize_diagnostic_text(getattr(cur, "message", None))
+            if api_details is None:
+                api_details = _sanitize_diagnostic_text(getattr(cur, "details", None))
+            if api_hint is None:
+                api_hint = _sanitize_diagnostic_text(getattr(cur, "hint", None))
 
         if category in ("unknown", "connect_error"):
             if isinstance(cur, socket.gaierror):
@@ -270,7 +373,10 @@ def _classify_transport_error(exc: BaseException) -> str:
 
     dns_info = ""
     raw_url = (os.getenv("SUPABASE_URL") or "").strip()
-    host = urlparse(raw_url).hostname if raw_url else None
+    try:
+        host = urlparse(raw_url).hostname if raw_url else None
+    except ValueError:
+        host = None
     if host:
         try:
             infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
@@ -280,11 +386,23 @@ def _classify_transport_error(exc: BaseException) -> str:
         except OSError as dns_exc:
             dns_info = f"dns_err={type(dns_exc).__name__}(errno={dns_exc.errno})"
 
-    status = getattr(exc, "status", None)
-    return (
-        f"category={category} chain={'->'.join(chain)} "
-        f"errno={err_no} status={status} {dns_info}".strip()
-    )
+    parts = [
+        f"category={category}",
+        f"chain={'->'.join(chain)}",
+        f"errno={err_no}",
+        f"status={http_status}",
+    ]
+    if api_code is not None:
+        parts.append(f"api_code={api_code}")
+    if api_message is not None:
+        parts.append(f'api_message="{api_message}"')
+    if api_details is not None:
+        parts.append(f'api_details="{api_details}"')
+    if api_hint is not None:
+        parts.append(f'api_hint="{api_hint}"')
+    if dns_info:
+        parts.append(dns_info)
+    return " ".join(parts)
 
 
 def _verify_supabase_jwt(token: str):

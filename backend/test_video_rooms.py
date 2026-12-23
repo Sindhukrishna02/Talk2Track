@@ -718,6 +718,127 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp_fail.json()["detail"], "Supabase connection check failed.")
         temp_http_fail.close.assert_called_once()
 
+    async def test_classify_api_error_captures_safe_fields_and_redacts_secrets(self):
+        api_err = PostgrestAPIError(
+            {
+                "code": "PGRST205",
+                "message": "Could not find table public.profiles in schema cache",
+                "details": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234 apikey=sb_publishable_secret123 https://projref.supabase.co/rest/v1/profiles",
+                "hint": "Double check your SUPABASE_KEY sb_secret_supersecret999 and retry",
+            }
+        )
+        http_code_err = PostgrestAPIError(
+            {
+                "code": "401",
+                "message": "Invalid API key",
+                "details": "custom-secret-anon-key-value",
+                "hint": "Check Supabase API key",
+            }
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://projref.supabase.co",
+                    "SUPABASE_KEY": "custom-secret-anon-key-value",
+                },
+                clear=False,
+            ),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            summary_pgrst = _classify_transport_error(api_err)
+            summary_http = _classify_transport_error(http_code_err)
+
+        self.assertIn("category=postgrest_api", summary_pgrst)
+        self.assertIn("api_code=PGRST205", summary_pgrst)
+        self.assertIn("Could not find table public.profiles in schema cache", summary_pgrst)
+        self.assertIn("Bearer [REDACTED]", summary_pgrst)
+        self.assertIn("[REDACTED_KEY]", summary_pgrst)
+        self.assertIn("[REDACTED_URL]", summary_pgrst)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", summary_pgrst)
+        self.assertNotIn("sb_publishable_secret123", summary_pgrst)
+        self.assertNotIn("sb_secret_supersecret999", summary_pgrst)
+        self.assertNotIn("https://projref.supabase.co", summary_pgrst)
+
+        self.assertIn("category=postgrest_api", summary_http)
+        self.assertIn("status=401", summary_http)
+        self.assertIn("api_code=401", summary_http)
+        self.assertIn('api_message="Invalid API key"', summary_http)
+        self.assertNotIn("custom-secret-anon-key-value", summary_http)
+
+        # Ensure /api/supabase-health logs safe APIError diagnostics without triggering IPv4 fallback
+        broken_db = MagicMock()
+        broken_db.table.return_value.select.return_value.limit.return_value.execute.side_effect = (
+            http_code_err
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://projref.supabase.co",
+                    "SUPABASE_KEY": "custom-secret-anon-key-value",
+                },
+                clear=False,
+            ),
+            patch("app.supabase", broken_db),
+            patch("app.build_supabase_http_client") as mock_fallback_http,
+            patch("app.socket.getaddrinfo", return_value=[]),
+            self.assertLogs("talk2track.api", level="WARNING") as captured_logs,
+        ):
+            resp = await self.client.get("/api/supabase-health")
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], "Supabase connection check failed.")
+        mock_fallback_http.assert_not_called()
+        combined_logs = "\n".join(captured_logs.output)
+        self.assertIn("category=postgrest_api", combined_logs)
+        self.assertIn("api_code=401", combined_logs)
+        self.assertNotIn("custom-secret-anon-key-value", combined_logs)
+
+        # Verify dict/quoted secrets, access_token/wss URLs, 5-digit SQLSTATE vs 3-digit HTTP codes, and non-string/failing details
+        class _BadStr:
+            def __str__(self) -> str:
+                raise ValueError("cannot stringify")
+
+        sqlstate_zero_padded = PostgrestAPIError(
+            {
+                "code": "00401",
+                "message": "PostgreSQL SQLSTATE warning",
+                "details": {"apikey": "hidden-dict-key", "access_token": "hidden-access-tok"},
+                "hint": "host projref.supabase.co ws=wss://livekit.secret.cloud/rtc",
+            }
+        )
+        sqlstate_42501 = PostgrestAPIError(
+            {
+                "code": "42501",
+                "message": "permission denied for table profiles",
+                "details": _BadStr(),
+                "hint": None,
+            }
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://projref.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            summary_zero = _classify_transport_error(sqlstate_zero_padded)
+            summary_42501 = _classify_transport_error(sqlstate_42501)
+
+        self.assertIn("status=None", summary_zero)
+        self.assertIn("api_code=00401", summary_zero)
+        self.assertNotIn("hidden-dict-key", summary_zero)
+        self.assertNotIn("hidden-access-tok", summary_zero)
+        self.assertNotIn("projref.supabase.co", summary_zero)
+        self.assertNotIn("livekit.secret.cloud", summary_zero)
+        self.assertIn("[REDACTED_URL]", summary_zero)
+
+        self.assertIn("status=None", summary_42501)
+        self.assertIn("api_code=42501", summary_42501)
+        self.assertIn('api_details="<unprintable>"', summary_42501)
+
 
 if __name__ == "__main__":
     unittest.main()
