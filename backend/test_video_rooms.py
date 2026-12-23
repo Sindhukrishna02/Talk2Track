@@ -1,0 +1,500 @@
+import os
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import jwt
+from livekit import api as livekit_api
+from livekit.api.twirp_client import ServerError as LiveKitServerError
+from postgrest.exceptions import APIError as PostgrestAPIError
+
+from app import (
+    _is_masked_or_placeholder,
+    _sign_livekit_jwt_with_clock_offset,
+    app,
+)
+
+
+class _FakeTableChain:
+    def __init__(self, db: "_FakeSupabaseDB", table_name: str) -> None:
+        self.db = db
+        self.table_name = table_name
+        self._op = ""
+        self._payload = None
+        self._filters: list[tuple[str, object]] = []
+
+    def insert(self, payload):
+        self._op = "insert"
+        self._payload = payload
+        return self
+
+    def delete(self):
+        self._op = "delete"
+        return self
+
+    def select(self, *_args):
+        return self
+
+    def single(self):
+        return self
+
+    def limit(self, *_args):
+        return self
+
+    def eq(self, col: str, val: object):
+        self._filters.append((col, val))
+        return self
+
+    def execute(self):
+        self.db.calls.append((self._op, self.table_name, self._payload, list(self._filters)))
+        if self._op == "insert" and self.table_name in self.db.insert_errors:
+            raise self.db.insert_errors[self.table_name]
+        if self._op == "insert":
+            if self.table_name == "meetings":
+                return SimpleNamespace(data={"id": "meeting-123"})
+            if self.table_name == "video_rooms":
+                return SimpleNamespace(data={"id": "room-456"})
+            return SimpleNamespace(data=[{"id": "part-789"}])
+        return SimpleNamespace(data=[])
+
+
+class _FakeSupabaseDB:
+    def __init__(self, insert_errors: dict[str, Exception] | None = None) -> None:
+        self.insert_errors = insert_errors or {}
+        self.calls: list[tuple[str, str, object, list[tuple[str, object]]]] = []
+
+    def table(self, name: str) -> _FakeTableChain:
+        return _FakeTableChain(self, name)
+
+
+class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.transport = httpx.ASGITransport(app=app)
+        self.client = httpx.AsyncClient(
+            transport=self.transport, base_url="http://testserver"
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+
+    async def test_video_rooms_requires_auth(self) -> None:
+        resp = await self.client.post(
+            "/api/video-rooms",
+            json={"title": "Weekly Sync"},
+        )
+        self.assertEqual(resp.status_code, 401)
+
+    def test_masked_secret_detection_and_clock_skew_jwt(self) -> None:
+        self.assertTrue(_is_masked_or_placeholder("••••••••••••••••••••••••••••••••"))
+        self.assertTrue(_is_masked_or_placeholder("****"))
+        self.assertTrue(_is_masked_or_placeholder(""))
+        self.assertFalse(_is_masked_or_placeholder("real_secret_value_1234567890"))
+
+        raw = (
+            livekit_api.AccessToken("APIkey123", "secret_value_that_is_at_least_32_chars")
+            .with_identity("user-1")
+            .with_grants(livekit_api.VideoGrants(room_join=True, room="r1"))
+            .to_jwt()
+        )
+        adjusted = _sign_livekit_jwt_with_clock_offset(
+            raw,
+            "secret_value_that_is_at_least_32_chars",
+            clock_offset_seconds=-240,
+            ttl_seconds=3600,
+        )
+        claims = jwt.decode(
+            adjusted,
+            "secret_value_that_is_at_least_32_chars",
+            algorithms=["HS256"],
+            options={"verify_nbf": False},
+        )
+        now = int(time.time())
+        self.assertLess(claims["nbf"], now - 200)
+
+    @patch("app.load_dotenv")
+    @patch("app._require_authenticated_user")
+    async def test_rejects_masked_livekit_secret_without_touching_db(
+        self, mock_auth, _mock_dotenv
+    ) -> None:
+        mock_auth.return_value = ("token", "user-1", {"email": "a@example.com"})
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_URL": "wss://demo.livekit.cloud",
+                "LIVEKIT_API_KEY": "APIkey123456789",
+                "LIVEKIT_API_SECRET": "•" * 32,
+            },
+        ):
+            resp = await self.client.post(
+                "/api/video-rooms",
+                headers={"Authorization": "Bearer tok"},
+                json={"title": "Design Review"},
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("masked", resp.json()["detail"].lower())
+
+    @patch("app._get_user_supabase_client")
+    @patch("app.load_dotenv")
+    @patch("app._require_authenticated_user")
+    async def test_supabase_rls_failure_rolls_back_meeting(
+        self, mock_auth, _mock_dotenv, mock_db_factory
+    ) -> None:
+        mock_auth.return_value = ("token", "user-1", {"email": "a@example.com"})
+        fake_db = _FakeSupabaseDB(
+            insert_errors={
+                "video_rooms": PostgrestAPIError(
+                    {"code": "42501", "message": "permission denied for table video_rooms"}
+                )
+            }
+        )
+        mock_db_factory.return_value = fake_db
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_URL": "wss://demo.livekit.cloud",
+                "LIVEKIT_API_KEY": "APIkey123456789",
+                "LIVEKIT_API_SECRET": "valid_secret_value_for_testing_1234567890",
+            },
+        ):
+            resp = await self.client.post(
+                "/api/video-rooms",
+                headers={"Authorization": "Bearer tok"},
+                json={"title": "Design Review"},
+            )
+
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("42501", resp.json()["detail"])
+        delete_tables = [c[1] for c in fake_db.calls if c[0] == "delete"]
+        self.assertEqual(delete_tables, ["meetings"])
+
+    @patch("app._detect_livekit_clock_offset", new_callable=AsyncMock)
+    @patch("app.livekit_api.LiveKitAPI")
+    @patch("app._get_user_supabase_client")
+    @patch("app.load_dotenv")
+    @patch("app._require_authenticated_user")
+    async def test_livekit_401_rolls_back_participants_rooms_and_meetings_in_order(
+        self, mock_auth, _mock_dotenv, mock_db_factory, mock_lk_cls, mock_clock
+    ) -> None:
+        mock_auth.return_value = ("token", "user-1", {"email": "host@example.com"})
+        mock_clock.return_value = 0
+        fake_db = _FakeSupabaseDB()
+        mock_db_factory.return_value = fake_db
+
+        lk_instance = MagicMock()
+        lk_instance.room.create_room = AsyncMock(
+            side_effect=LiveKitServerError("unknown", "invalid token", status=401)
+        )
+        lk_instance.aclose = AsyncMock()
+        mock_lk_cls.return_value = lk_instance
+
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_URL": "wss://demo.livekit.cloud",
+                "LIVEKIT_API_KEY": "APIkey123456789",
+                "LIVEKIT_API_SECRET": "valid_secret_value_for_testing_1234567890",
+            },
+        ):
+            resp = await self.client.post(
+                "/api/video-rooms",
+                headers={"Authorization": "Bearer tok"},
+                json={"title": "Sprint Planning"},
+            )
+
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("401", resp.json()["detail"])
+        delete_tables = [c[1] for c in fake_db.calls if c[0] == "delete"]
+        self.assertEqual(
+            delete_tables,
+            ["video_room_participants", "video_rooms", "meetings"],
+        )
+
+    @patch("app._detect_livekit_clock_offset", new_callable=AsyncMock)
+    @patch("app.livekit_api.LiveKitAPI")
+    @patch("app._get_user_supabase_client")
+    @patch("app.load_dotenv")
+    @patch("app._require_authenticated_user")
+    async def test_create_video_room_success(
+        self, mock_auth, _mock_dotenv, mock_db_factory, mock_lk_cls, mock_clock
+    ) -> None:
+        mock_auth.return_value = (
+            "token",
+            "user-1",
+            {"email": "host@example.com", "full_name": "Host User"},
+        )
+        mock_clock.return_value = -200
+        fake_db = _FakeSupabaseDB()
+        mock_db_factory.return_value = fake_db
+
+        lk_instance = MagicMock()
+        lk_instance.room.create_room = AsyncMock(return_value=SimpleNamespace(name="ok"))
+        lk_instance.aclose = AsyncMock()
+        mock_lk_cls.return_value = lk_instance
+
+        secret = "valid_secret_value_for_testing_1234567890"
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_URL": "wss://demo.livekit.cloud",
+                "LIVEKIT_API_KEY": "APIkey123456789",
+                "LIVEKIT_API_SECRET": secret,
+                "FRONTEND_URL": "",
+            },
+        ):
+            resp = await self.client.post(
+                "/api/video-rooms",
+                headers={
+                    "Authorization": "Bearer tok",
+                    "Origin": "http://127.0.0.1:3000",
+                },
+                json={
+                    "title": "Architecture Sync",
+                    "description": "Review API changes",
+                    "waiting_room_enabled": True,
+                    "participant_chat_enabled": True,
+                },
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["meeting_id"], "meeting-123")
+        self.assertEqual(body["room_id"], "room-456")
+        self.assertEqual(body["role"], "host")
+        self.assertTrue(body["invite_url"].startswith("http://127.0.0.1:3000/join/"))
+
+        claims = jwt.decode(
+            body["token"],
+            secret,
+            algorithms=["HS256"],
+            options={"verify_nbf": False},
+        )
+        self.assertEqual(claims["sub"], "user-1")
+        self.assertEqual(claims["name"], "Host User")
+        self.assertTrue(claims["video"]["roomJoin"])
+        self.assertTrue(claims["video"]["roomAdmin"])
+        self.assertEqual(claims["video"]["room"], body["room_name"])
+
+        insert_tables = [c[1] for c in fake_db.calls if c[0] == "insert"]
+        self.assertEqual(
+            insert_tables,
+            ["meetings", "video_rooms", "video_room_participants"],
+        )
+
+    @patch("app.join_room_via_invite")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_join_with_waiting_room_withholds_livekit_token(
+        self, mock_auth, mock_db_factory, mock_join
+    ) -> None:
+        mock_auth.return_value = ("token", "guest-1", {"email": "guest@example.com"})
+        mock_db_factory.return_value = _FakeSupabaseDB()
+        mock_join.return_value = {
+            "room_id": "room-1",
+            "meeting_id": "m-1",
+            "room_name": "t2t-abc",
+            "meeting_title": "Weekly Sync",
+            "room_status": "scheduled",
+            "waiting_room_enabled": True,
+            "participant_chat_enabled": True,
+            "participant_id": "p-guest",
+            "participant_identity": "guest-1",
+            "display_name": "Guest",
+            "role": "participant",
+            "admission_status": "waiting",
+        }
+
+        resp = await self.client.post(
+            "/api/video-rooms/invite/inv-123/join",
+            headers={"Authorization": "Bearer tok"},
+            json={"display_name": "Guest"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertFalse(body["joined"])
+        self.assertEqual(body["admission_status"], "waiting")
+        self.assertIsNone(body["token"])
+        self.assertIsNone(body["livekit_url"])
+
+    @patch("app.ensure_livekit_room_exists", new_callable=AsyncMock)
+    @patch("app._detect_livekit_clock_offset", new_callable=AsyncMock)
+    @patch("app.load_and_validate_livekit_config")
+    @patch("app.join_room_via_invite")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_admitted_participant_receives_non_admin_token(
+        self,
+        mock_auth,
+        mock_db_factory,
+        mock_join,
+        mock_cfg,
+        mock_clock,
+        _mock_ensure,
+    ) -> None:
+        secret = "valid_secret_value_for_testing_1234567890"
+        mock_auth.return_value = ("token", "guest-1", {"email": "guest@example.com"})
+        mock_db_factory.return_value = _FakeSupabaseDB()
+        mock_cfg.return_value = (
+            "wss://demo.livekit.cloud",
+            "https://demo.livekit.cloud",
+            "APIkey123456789",
+            secret,
+        )
+        mock_clock.return_value = 0
+        mock_join.return_value = {
+            "room_id": "room-1",
+            "meeting_id": "m-1",
+            "room_name": "t2t-abc",
+            "meeting_title": "Weekly Sync",
+            "room_status": "scheduled",
+            "waiting_room_enabled": False,
+            "participant_chat_enabled": False,
+            "participant_id": "p-guest",
+            "participant_identity": "guest-1",
+            "display_name": "Guest",
+            "role": "participant",
+            "admission_status": "active",
+        }
+
+        resp = await self.client.post(
+            "/api/video-rooms/invite/inv-123/join",
+            headers={"Authorization": "Bearer tok"},
+            json={"display_name": "Guest"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["joined"])
+        self.assertEqual(body["role"], "participant")
+        claims = jwt.decode(
+            body["token"], secret, algorithms=["HS256"], options={"verify_nbf": False}
+        )
+        self.assertFalse(claims["video"].get("roomAdmin", False))
+        self.assertFalse(claims["video"].get("canPublishData", True))
+        self.assertTrue(claims["video"]["roomJoin"])
+
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_non_host_cannot_call_host_only_endpoints(
+        self, mock_auth, mock_db_factory
+    ) -> None:
+        mock_auth.return_value = ("token", "guest-1", {"email": "guest@example.com"})
+
+        class _OwnerCheckDB(_FakeSupabaseDB):
+            def table(self, name: str):
+                chain = super().table(name)
+                if name == "video_rooms":
+                    chain.execute = lambda: SimpleNamespace(
+                        data=[
+                            {
+                                "id": "room-1",
+                                "meeting_id": "m-1",
+                                "owner_id": "host-owner",
+                                "room_name": "t2t-abc",
+                                "status": "scheduled",
+                            }
+                        ]
+                    )
+                return chain
+
+        mock_db_factory.return_value = _OwnerCheckDB()
+
+        for method, path in [
+            ("GET", "/api/video-rooms/room-1/participants"),
+            ("POST", "/api/video-rooms/room-1/participants/p-2/admit"),
+            ("POST", "/api/video-rooms/room-1/participants/p-2/reject"),
+            ("POST", "/api/video-rooms/room-1/participants/p-2/remove"),
+            ("POST", "/api/video-rooms/room-1/participants/guest-2/mute"),
+            ("POST", "/api/video-rooms/room-1/end"),
+        ]:
+            resp = await self.client.request(
+                method, path, headers={"Authorization": "Bearer tok"}
+            )
+            self.assertEqual(resp.status_code, 403, msg=f"{method} {path} should return 403")
+
+    @patch("app.build_livekit_api_client")
+    @patch("app._detect_livekit_clock_offset", new_callable=AsyncMock)
+    @patch("app.load_and_validate_livekit_config")
+    @patch("app.require_verified_host_room")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_host_end_meeting_marks_ended_and_deletes_livekit_room(
+        self,
+        mock_auth,
+        mock_db_factory,
+        mock_host_room,
+        mock_cfg,
+        mock_clock,
+        mock_lk_builder,
+    ) -> None:
+        mock_auth.return_value = ("token", "host-1", {"email": "host@example.com"})
+
+        class _UpdateCaptureDB(_FakeSupabaseDB):
+            def __init__(self):
+                super().__init__()
+                self.updates: list[tuple[str, object]] = []
+
+            def table(self, name: str):
+                chain = super().table(name)
+
+                def _upd(payload):
+                    self.updates.append((name, payload))
+                    return chain
+
+                chain.update = _upd
+                return chain
+
+        fake_db = _UpdateCaptureDB()
+        mock_db_factory.return_value = fake_db
+        mock_host_room.return_value = {
+            "id": "room-1",
+            "meeting_id": "m-1",
+            "owner_id": "host-1",
+            "room_name": "t2t-abc",
+            "status": "scheduled",
+        }
+        mock_cfg.return_value = (
+            "wss://demo.livekit.cloud",
+            "https://demo.livekit.cloud",
+            "APIkey123456789",
+            "valid_secret_value_for_testing_1234567890",
+        )
+        mock_clock.return_value = 0
+
+        lk_client = MagicMock()
+        lk_client.room.delete_room = AsyncMock()
+        lk_client.aclose = AsyncMock()
+        mock_lk_builder.return_value = lk_client
+
+        resp = await self.client.post(
+            "/api/video-rooms/room-1/end",
+            headers={"Authorization": "Bearer tok"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "ended")
+        self.assertIn(("video_rooms", {"status": "ended"}), fake_db.updates)
+        self.assertIn(("meetings", {"status": "completed"}), fake_db.updates)
+        lk_client.room.delete_room.assert_awaited_once()
+
+    async def test_legacy_meetings_endpoint_requires_auth(self):
+        resp_get = await self.client.get("/api/meetings")
+        self.assertIn(resp_get.status_code, (401, 503))
+
+        resp_post = await self.client.post("/api/meetings", json={"title": "Demo"})
+        self.assertIn(resp_post.status_code, (401, 503))
+
+    async def test_supabase_health_hides_raw_exception_details(self):
+        broken_db = MagicMock()
+        broken_db.table.return_value.select.return_value.limit.return_value.execute.side_effect = RuntimeError(
+            "secret connection string leaked"
+        )
+        with patch("app.supabase", broken_db):
+            resp = await self.client.get("/api/supabase-health")
+        self.assertEqual(resp.status_code, 503)
+        self.assertNotIn("secret connection string leaked", resp.json()["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()
