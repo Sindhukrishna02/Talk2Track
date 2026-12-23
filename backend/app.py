@@ -77,6 +77,7 @@ from supabase_auth.errors import AuthApiError, AuthRetryableError
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from egress_service import (
@@ -244,8 +245,8 @@ def _sanitize_diagnostic_text(value: Any, max_len: int = 160) -> str | None:
         text,
     )
     text = re.sub(
-        r"(?i)(?:[A-Za-z0-9_-]*?(?:apikey|api_key|api-key|authorization|secret|token|password|credential|signature))(['\"]?\s*[:=]\s*['\"]?)(?:(?:Bearer|Basic)\s+)?[^\s,;'\"},\]]+",
-        r"\1[REDACTED]",
+        r"(?i)([A-Za-z0-9_-]*?(?:apikey|api_key|api-key|authorization|secret|token|password|credential|signature))(['\"]?\s*[:=]\s*['\"]?)(?:(?:Bearer|Basic)\s+)?(?:\[[^\]]+\]|[^\s,;'\"},\]]+)",
+        r"\1\2[REDACTED]",
         text,
     )
     text = re.sub(r"(?i)(?:https?|wss?)://[^\s'\"]+", "[REDACTED_URL]", text)
@@ -295,8 +296,8 @@ def _parse_http_status_from_api_code(raw_code: Any) -> int | None:
     return None
 
 
-def _classify_transport_error(exc: BaseException) -> str:
-    """Produce a safe, secret-free diagnostic summary for transport/API errors."""
+def _extract_transport_diagnostics(exc: BaseException) -> dict[str, Any]:
+    """Extract safe, secret-free diagnostic fields for transport and PostgREST API errors."""
     chain: list[str] = []
     seen: set[int] = set()
     cur: BaseException | None = exc
@@ -386,22 +387,38 @@ def _classify_transport_error(exc: BaseException) -> str:
         except OSError as dns_exc:
             dns_info = f"dns_err={type(dns_exc).__name__}(errno={dns_exc.errno})"
 
+    return {
+        "category": category,
+        "chain": "->".join(chain),
+        "errno": err_no,
+        "status": http_status,
+        "api_code": api_code,
+        "api_message": api_message,
+        "api_details": api_details,
+        "api_hint": api_hint,
+        "dns_info": dns_info,
+    }
+
+
+def _classify_transport_error(exc: BaseException) -> str:
+    """Produce a safe, secret-free diagnostic summary for transport/API errors."""
+    diag = _extract_transport_diagnostics(exc)
     parts = [
-        f"category={category}",
-        f"chain={'->'.join(chain)}",
-        f"errno={err_no}",
-        f"status={http_status}",
+        f"category={diag['category']}",
+        f"chain={diag['chain']}",
+        f"errno={diag['errno']}",
+        f"status={diag['status']}",
     ]
-    if api_code is not None:
-        parts.append(f"api_code={api_code}")
-    if api_message is not None:
-        parts.append(f'api_message="{api_message}"')
-    if api_details is not None:
-        parts.append(f'api_details="{api_details}"')
-    if api_hint is not None:
-        parts.append(f'api_hint="{api_hint}"')
-    if dns_info:
-        parts.append(dns_info)
+    if diag["api_code"] is not None:
+        parts.append(f"api_code={diag['api_code']}")
+    if diag["api_message"] is not None:
+        parts.append(f'api_message="{diag["api_message"]}"')
+    if diag["api_details"] is not None:
+        parts.append(f'api_details="{diag["api_details"]}"')
+    if diag["api_hint"] is not None:
+        parts.append(f'api_hint="{diag["api_hint"]}"')
+    if diag["dns_info"]:
+        parts.append(diag["dns_info"])
     return " ".join(parts)
 
 
@@ -624,6 +641,7 @@ def supabase_health():
         }
 
     except Exception as error:
+        reported_error: BaseException = error
         if _is_connection_failure(error):
             logger.warning(
                 "Supabase health check connection failed (%s); trying IPv4 HTTP/1.1 fallback",
@@ -648,6 +666,7 @@ def supabase_health():
                         "service": "Talk2Track Supabase Database",
                     }
                 except Exception as fallback_error:
+                    reported_error = fallback_error
                     logger.warning(
                         "Supabase health check failed after IPv4 fallback: %s (%s)",
                         type(fallback_error).__name__,
@@ -662,9 +681,20 @@ def supabase_health():
                 _classify_transport_error(error),
             )
 
-        raise HTTPException(
+        diag = _extract_transport_diagnostics(reported_error)
+        return JSONResponse(
             status_code=503,
-            detail="Supabase connection check failed."
+            content={
+                "detail": "Supabase connection check failed.",
+                "diagnostics": {
+                    "category": diag["category"],
+                    "api_code": diag["api_code"],
+                    "status": diag["status"],
+                    "api_message": diag["api_message"],
+                    "api_details": diag["api_details"],
+                    "api_hint": diag["api_hint"],
+                },
+            },
         )
 
 

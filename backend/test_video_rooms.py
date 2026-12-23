@@ -502,6 +502,9 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
             resp = await self.client.get("/api/supabase-health")
         self.assertEqual(resp.status_code, 503)
         self.assertNotIn("secret connection string leaked", resp.json()["detail"])
+        self.assertNotIn("secret connection string leaked", resp.text)
+        self.assertEqual(resp.json()["diagnostics"]["category"], "unknown")
+        self.assertIsNone(resp.json()["diagnostics"]["api_message"])
 
     def test_require_authenticated_user_handles_expired_jwt_and_transient_retry(self):
         fake_user = SimpleNamespace(
@@ -838,6 +841,73 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("status=None", summary_42501)
         self.assertIn("api_code=42501", summary_42501)
         self.assertIn('api_details="<unprintable>"', summary_42501)
+
+    async def test_supabase_health_returns_safe_structured_diagnostics_and_redacts_secrets(self):
+        # 1) Normal success response remains unchanged
+        ok_db = MagicMock()
+        ok_db.table.return_value.select.return_value.limit.return_value.execute.return_value = (
+            SimpleNamespace(data=[])
+        )
+        with patch("app.supabase", ok_db):
+            ok_resp = await self.client.get("/api/supabase-health")
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(
+            ok_resp.json(),
+            {"status": "connected", "service": "Talk2Track Supabase Database"},
+        )
+
+        # 2) PostgrestAPIError returns safe structured diagnostics with all sensitive values redacted
+        api_err = PostgrestAPIError(
+            {
+                "code": "401",
+                "message": "Invalid API key for https://projref.supabase.co/rest/v1/profiles",
+                "details": (
+                    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig999 "
+                    "apikey=sb_publishable_livekey123 password=super-secret-pass "
+                    "env=custom-secret-anon-key-value"
+                ),
+                "hint": "Check SUPABASE_KEY sb_secret_privkey999",
+            }
+        )
+        broken_db = MagicMock()
+        broken_db.table.return_value.select.return_value.limit.return_value.execute.side_effect = (
+            api_err
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://projref.supabase.co",
+                    "SUPABASE_KEY": "custom-secret-anon-key-value",
+                },
+                clear=False,
+            ),
+            patch("app.supabase", broken_db),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            err_resp = await self.client.get("/api/supabase-health")
+
+        self.assertEqual(err_resp.status_code, 503)
+        payload = err_resp.json()
+        self.assertEqual(payload["detail"], "Supabase connection check failed.")
+        diag = payload["diagnostics"]
+        self.assertEqual(diag["category"], "postgrest_api")
+        self.assertEqual(diag["api_code"], "401")
+        self.assertEqual(diag["status"], 401)
+        self.assertIn("[REDACTED_URL]", diag["api_message"])
+        self.assertIn("[REDACTED_KEY]", diag["api_hint"])
+
+        raw_body = err_resp.text
+        for forbidden in (
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sb_publishable_livekey123",
+            "sb_secret_privkey999",
+            "super-secret-pass",
+            "custom-secret-anon-key-value",
+            "https://projref.supabase.co",
+            "projref.supabase.co",
+        ):
+            self.assertNotIn(forbidden, raw_body)
 
 
 if __name__ == "__main__":
