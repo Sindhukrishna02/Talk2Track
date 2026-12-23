@@ -232,7 +232,7 @@ def _classify_transport_error(exc: BaseException) -> str:
         seen.add(id(cur))
         chain.append(type(cur).__name__)
 
-        if category == "unknown":
+        if category in ("unknown", "connect_error"):
             if isinstance(cur, socket.gaierror):
                 category = "dns"
                 err_no = cur.errno
@@ -259,9 +259,9 @@ def _classify_transport_error(exc: BaseException) -> str:
                     category = "refused"
                 elif cur.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
                     category = "network_unreachable"
-            elif isinstance(cur, httpx.ConnectError):
+            elif category == "unknown" and isinstance(cur, httpx.ConnectError):
                 category = "connect_error"
-            elif isinstance(cur, AuthRetryableError):
+            elif category == "unknown" and isinstance(cur, AuthRetryableError):
                 status_val = getattr(cur, "status", None)
                 if isinstance(status_val, int) and status_val >= 500:
                     category = "upstream_http"

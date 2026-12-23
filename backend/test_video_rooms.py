@@ -586,7 +586,7 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
             return outer
 
         cases: list[tuple[BaseException, str]] = [
-            (_chain(httpx.ConnectError("secret-token-leak"), socket.gaierror(errno.EAI_AGAIN, "dns")), "dns"),
+            (_chain(httpx.ConnectError("secret-token-leak"), socket.gaierror(socket.EAI_AGAIN, "dns")), "dns"),
             (_chain(httpx.ConnectError("https://secret.supabase.co/auth"), ssl.SSLError("cert fail")), "tls"),
             (_chain(httpx.ConnectError("refused"), OSError(errno.ECONNREFUSED, "refused")), "refused"),
             (_chain(httpx.ConnectError("unreach"), OSError(errno.ENETUNREACH, "net unreach")), "network_unreachable"),
