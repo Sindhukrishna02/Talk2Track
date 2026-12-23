@@ -1,4 +1,7 @@
+import errno
 import os
+import socket
+import ssl
 import time
 import unittest
 from types import SimpleNamespace
@@ -12,11 +15,14 @@ from postgrest.exceptions import APIError as PostgrestAPIError
 from supabase_auth.errors import AuthApiError, AuthRetryableError
 
 from app import (
+    _classify_transport_error,
+    _is_connection_failure,
     _is_masked_or_placeholder,
     _require_authenticated_user,
     _sign_livekit_jwt_with_clock_offset,
     app,
 )
+from database import build_supabase_client_options, build_supabase_http_client
 
 
 class _FakeTableChain:
@@ -553,6 +559,164 @@ class VideoRoomsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as ctx_503:
                 _require_authenticated_user("Bearer valid-tok")
             self.assertEqual(ctx_503.exception.status_code, 503)
+
+    def test_supabase_http_client_disables_http2_and_supports_ipv4_fallback(self):
+        default_http = build_supabase_http_client()
+        ipv4_http = build_supabase_http_client(force_ipv4=True)
+        try:
+            self.assertFalse(default_http._transport._pool._http2)
+            self.assertIsNone(default_http._transport._pool._local_address)
+            self.assertFalse(ipv4_http._transport._pool._http2)
+            self.assertEqual(ipv4_http._transport._pool._local_address, "0.0.0.0")
+
+            opts = build_supabase_client_options()
+            try:
+                self.assertIsNotNone(opts.httpx_client)
+                self.assertFalse(opts.httpx_client._transport._pool._http2)
+            finally:
+                if opts.httpx_client is not None:
+                    opts.httpx_client.close()
+        finally:
+            default_http.close()
+            ipv4_http.close()
+
+    def test_classify_transport_error_covers_all_categories_without_leaking_secrets(self):
+        def _chain(outer: BaseException, inner: BaseException) -> BaseException:
+            outer.__cause__ = inner
+            return outer
+
+        cases: list[tuple[BaseException, str]] = [
+            (_chain(httpx.ConnectError("secret-token-leak"), socket.gaierror(errno.EAI_AGAIN, "dns")), "dns"),
+            (_chain(httpx.ConnectError("https://secret.supabase.co/auth"), ssl.SSLError("cert fail")), "tls"),
+            (_chain(httpx.ConnectError("refused"), OSError(errno.ECONNREFUSED, "refused")), "refused"),
+            (_chain(httpx.ConnectError("unreach"), OSError(errno.ENETUNREACH, "net unreach")), "network_unreachable"),
+            (httpx.ReadTimeout("timed out"), "timeout"),
+            (httpx.RemoteProtocolError("bad h2 frame"), "protocol"),
+        ]
+
+        with (
+            patch.dict(os.environ, {"SUPABASE_URL": "https://secret-proj.supabase.co"}, clear=False),
+            patch(
+                "app.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.2.3.4", 443))],
+            ),
+        ):
+            for err, expected_category in cases:
+                summary = _classify_transport_error(err)
+                self.assertIn(f"category={expected_category}", summary)
+                self.assertIn("dns_v4=1,dns_v6=0", summary)
+                self.assertNotIn("secret-token-leak", summary)
+                self.assertNotIn("secret-proj.supabase.co", summary)
+                self.assertNotIn("https://", summary)
+
+    def test_verify_supabase_jwt_retry_closes_temp_client_and_uses_ipv4_only_on_connection_error(self):
+        fake_user = SimpleNamespace(
+            id="user-2",
+            email="retry@example.com",
+            user_metadata={"full_name": "Retry User"},
+        )
+        conn_exc = httpx.ConnectError("connect failed")
+        retryable_conn = AuthRetryableError("connect failed", 0)
+        retryable_conn.__cause__ = conn_exc
+
+        flaky_client = MagicMock()
+        flaky_client.auth.get_user.side_effect = retryable_conn
+        fresh_client = MagicMock()
+        fresh_client.auth.get_user.return_value = SimpleNamespace(user=fake_user)
+        temp_http_conn = MagicMock()
+
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", flaky_client),
+            patch("app.build_supabase_http_client", return_value=temp_http_conn) as mock_build_http,
+            patch("app.create_client", return_value=fresh_client),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            _, uid, _ = _require_authenticated_user("Bearer valid-tok")
+
+        self.assertEqual(uid, "user-2")
+        mock_build_http.assert_called_once_with(force_ipv4=True)
+        temp_http_conn.close.assert_called_once()
+
+        # Upstream HTTP 503 should NOT force IPv4, and must still close temp HTTP client
+        upstream_503 = AuthRetryableError("gateway 503", 503)
+        flaky_503_client = MagicMock()
+        flaky_503_client.auth.get_user.side_effect = upstream_503
+        temp_http_503 = MagicMock()
+        self.assertFalse(_is_connection_failure(upstream_503))
+
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", flaky_503_client),
+            patch("app.build_supabase_http_client", return_value=temp_http_503) as mock_build_503,
+            patch("app.create_client", return_value=fresh_client),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            _, uid2, _ = _require_authenticated_user("Bearer valid-tok")
+
+        self.assertEqual(uid2, "user-2")
+        mock_build_503.assert_called_once_with(force_ipv4=False)
+        temp_http_503.close.assert_called_once()
+
+    async def test_supabase_health_ipv4_fallback_and_cleanup(self):
+        broken_db = MagicMock()
+        broken_db.table.return_value.select.return_value.limit.return_value.execute.side_effect = (
+            httpx.ConnectError("network unreachable")
+        )
+        ok_fallback_db = MagicMock()
+        ok_fallback_db.table.return_value.select.return_value.limit.return_value.execute.return_value = (
+            SimpleNamespace(data=[])
+        )
+        temp_http = MagicMock()
+
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", broken_db),
+            patch("app.build_supabase_http_client", return_value=temp_http) as mock_build_http,
+            patch("app.create_client", return_value=ok_fallback_db),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            resp = await self.client.get("/api/supabase-health")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "connected")
+        mock_build_http.assert_called_once_with(force_ipv4=True)
+        temp_http.close.assert_called_once()
+
+        # When fallback also fails, client is still closed and 503 hides raw error details
+        failing_fallback_db = MagicMock()
+        failing_fallback_db.table.return_value.select.return_value.limit.return_value.execute.side_effect = (
+            httpx.ConnectError("secret internal failure")
+        )
+        temp_http_fail = MagicMock()
+        with (
+            patch.dict(
+                os.environ,
+                {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_KEY": "anon"},
+                clear=False,
+            ),
+            patch("app.supabase", broken_db),
+            patch("app.build_supabase_http_client", return_value=temp_http_fail),
+            patch("app.create_client", return_value=failing_fallback_db),
+            patch("app.socket.getaddrinfo", return_value=[]),
+        ):
+            resp_fail = await self.client.get("/api/supabase-health")
+
+        self.assertEqual(resp_fail.status_code, 503)
+        self.assertEqual(resp_fail.json()["detail"], "Supabase connection check failed.")
+        temp_http_fail.close.assert_called_once()
 
 
 if __name__ == "__main__":

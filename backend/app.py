@@ -18,7 +18,7 @@ from collaboration_service import (
     set_participant_permissions,
     update_room_controls,
 )
-from database import supabase
+from database import build_supabase_http_client, supabase
 from project_assistant import (
     AssistantTurn,
     ProjectAccessError,
@@ -50,14 +50,18 @@ from video_rooms_service import (
 )
 from contextlib import asynccontextmanager
 import asyncio
+import errno
 import logging
 import os
 import secrets
+import socket
+import ssl
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -67,6 +71,7 @@ from livekit import api as livekit_api
 from livekit.api.twirp_client import ServerError as LiveKitServerError
 from postgrest.exceptions import APIError as PostgrestAPIError
 from supabase import create_client
+from supabase.lib.client_options import SyncClientOptions
 from supabase_auth.errors import AuthApiError, AuthRetryableError
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
@@ -188,6 +193,100 @@ class ExecutiveReportRequest(BaseModel):
     project_id: str | None = Field(default=None, max_length=100)
 
 
+def _is_connection_failure(exc: BaseException) -> bool:
+    """Return True when the exception chain indicates a failed TCP/DNS/TLS connection."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                socket.gaierror,
+                ssl.SSLError,
+            ),
+        ):
+            return True
+        if isinstance(cur, OSError) and cur.errno in (
+            errno.ECONNREFUSED,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.ENETDOWN,
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return isinstance(exc, AuthRetryableError) and getattr(exc, "status", None) == 0
+
+
+def _classify_transport_error(exc: BaseException) -> str:
+    """Produce a safe, secret-free diagnostic summary for transport/connection errors."""
+    chain: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    category = "unknown"
+    err_no: int | None = None
+
+    while cur is not None and id(cur) not in seen and len(chain) < 6:
+        seen.add(id(cur))
+        chain.append(type(cur).__name__)
+
+        if category == "unknown":
+            if isinstance(cur, socket.gaierror):
+                category = "dns"
+                err_no = cur.errno
+            elif isinstance(cur, ssl.SSLError):
+                category = "tls"
+                err_no = cur.errno
+            elif isinstance(
+                cur,
+                (
+                    httpx.ConnectTimeout,
+                    httpx.ReadTimeout,
+                    httpx.WriteTimeout,
+                    httpx.PoolTimeout,
+                    TimeoutError,
+                    socket.timeout,
+                ),
+            ):
+                category = "timeout"
+            elif isinstance(cur, httpx.RemoteProtocolError):
+                category = "protocol"
+            elif isinstance(cur, OSError) and cur.errno is not None:
+                err_no = cur.errno
+                if cur.errno == errno.ECONNREFUSED:
+                    category = "refused"
+                elif cur.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+                    category = "network_unreachable"
+            elif isinstance(cur, httpx.ConnectError):
+                category = "connect_error"
+            elif isinstance(cur, AuthRetryableError):
+                status_val = getattr(cur, "status", None)
+                if isinstance(status_val, int) and status_val >= 500:
+                    category = "upstream_http"
+
+        cur = cur.__cause__ or cur.__context__
+
+    dns_info = ""
+    raw_url = (os.getenv("SUPABASE_URL") or "").strip()
+    host = urlparse(raw_url).hostname if raw_url else None
+    if host:
+        try:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            v4_count = sum(1 for item in infos if item[0] == socket.AF_INET)
+            v6_count = sum(1 for item in infos if item[0] == socket.AF_INET6)
+            dns_info = f"dns_v4={v4_count},dns_v6={v6_count}"
+        except OSError as dns_exc:
+            dns_info = f"dns_err={type(dns_exc).__name__}(errno={dns_exc.errno})"
+
+    status = getattr(exc, "status", None)
+    return (
+        f"category={category} chain={'->'.join(chain)} "
+        f"errno={err_no} status={status} {dns_info}".strip()
+    )
+
+
 def _verify_supabase_jwt(token: str):
     if supabase is None:
         raise HTTPException(
@@ -203,15 +302,23 @@ def _verify_supabase_jwt(token: str):
             detail="Your session has expired or is invalid. Please sign in again.",
         ) from exc
     except (AuthRetryableError, httpx.HTTPError, RuntimeError) as exc:
+        use_ipv4_fallback = _is_connection_failure(exc)
         logger.warning(
-            "Transient error verifying Supabase session (%s); retrying with fresh client",
+            "Transient error verifying Supabase session (%s); retrying with %s HTTP/1.1 client (%s)",
             type(exc).__name__,
+            "IPv4" if use_ipv4_fallback else "fresh",
+            _classify_transport_error(exc),
         )
-        supabase_url = (os.getenv("SUPABASE_URL") or "").strip()
+        supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
         supabase_key = (os.getenv("SUPABASE_KEY") or "").strip()
         if supabase_url and supabase_key:
+            retry_http = build_supabase_http_client(force_ipv4=use_ipv4_fallback)
             try:
-                fresh_client = create_client(supabase_url, supabase_key)
+                fresh_client = create_client(
+                    supabase_url,
+                    supabase_key,
+                    options=SyncClientOptions(httpx_client=retry_http),
+                )
                 return fresh_client.auth.get_user(token)
             except AuthApiError as retry_auth_exc:
                 raise HTTPException(
@@ -220,8 +327,9 @@ def _verify_supabase_jwt(token: str):
                 ) from retry_auth_exc
             except (AuthRetryableError, httpx.HTTPError, RuntimeError) as retry_net_exc:
                 logger.warning(
-                    "Supabase auth verification retry failed (%s)",
+                    "Supabase auth verification retry failed (%s; %s)",
                     type(retry_net_exc).__name__,
+                    _classify_transport_error(retry_net_exc),
                 )
                 raise HTTPException(
                     status_code=503,
@@ -236,6 +344,8 @@ def _verify_supabase_jwt(token: str):
                     status_code=401,
                     detail="Unable to verify user session with Supabase.",
                 ) from retry_exc
+            finally:
+                retry_http.close()
 
         raise HTTPException(
             status_code=503,
@@ -281,8 +391,8 @@ def _require_authenticated_user(authorization: str | None) -> tuple[str, str, di
             detail="Unable to verify user session with Supabase.",
         ) from exc
 def _get_user_supabase_client(access_token: str):
-    supabase_url = os.getenv("SUPABASE_URL")
-    supabase_key = os.getenv("SUPABASE_KEY")
+    supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    supabase_key = (os.getenv("SUPABASE_KEY") or "").strip()
 
     if not supabase_url or not supabase_key:
         raise HTTPException(
@@ -290,11 +400,17 @@ def _get_user_supabase_client(access_token: str):
             detail="Supabase configuration is missing.",
         )
 
+    http_client = build_supabase_http_client()
     try:
-        client = create_client(supabase_url, supabase_key)
+        client = create_client(
+            supabase_url,
+            supabase_key,
+            options=SyncClientOptions(httpx_client=http_client),
+        )
         client.postgrest.auth(access_token)
         return client
     except Exception as exc:
+        http_client.close()
         raise HTTPException(
             status_code=503,
             detail="Unable to initialize authenticated database access.",
@@ -390,7 +506,44 @@ def supabase_health():
         }
 
     except Exception as error:
-        logger.warning("Supabase health check failed: %s", type(error).__name__)
+        if _is_connection_failure(error):
+            logger.warning(
+                "Supabase health check connection failed (%s); trying IPv4 HTTP/1.1 fallback",
+                _classify_transport_error(error),
+            )
+            supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+            supabase_key = (os.getenv("SUPABASE_KEY") or "").strip()
+            if supabase_url and supabase_key:
+                fallback_http = build_supabase_http_client(force_ipv4=True)
+                try:
+                    fallback_client = create_client(
+                        supabase_url,
+                        supabase_key,
+                        options=SyncClientOptions(httpx_client=fallback_http),
+                    )
+                    fallback_client.table("profiles").select("id").limit(1).execute()
+                    logger.warning(
+                        "Supabase health check recovered via IPv4 HTTP/1.1 fallback"
+                    )
+                    return {
+                        "status": "connected",
+                        "service": "Talk2Track Supabase Database",
+                    }
+                except Exception as fallback_error:
+                    logger.warning(
+                        "Supabase health check failed after IPv4 fallback: %s (%s)",
+                        type(fallback_error).__name__,
+                        _classify_transport_error(fallback_error),
+                    )
+                finally:
+                    fallback_http.close()
+        else:
+            logger.warning(
+                "Supabase health check failed: %s (%s)",
+                type(error).__name__,
+                _classify_transport_error(error),
+            )
+
         raise HTTPException(
             status_code=503,
             detail="Supabase connection check failed."
@@ -1776,31 +1929,38 @@ async def livekit_webhook_endpoint(request: Request):
         raise HTTPException(status_code=401, detail="Invalid LiveKit webhook signature.") from exc
 
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    supabase_url = os.getenv("SUPABASE_URL", "").strip()
+    supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     if service_key and supabase_url and getattr(event, "egress_info", None):
         eg = event.egress_info
         egress_id = getattr(eg, "egress_id", "")
         if egress_id:
-            admin_db = create_client(supabase_url, service_key)
-            mapped = EGRESS_STATUS_MAP.get(int(getattr(eg, "status", 0)), "active")
-            patch: dict[str, Any] = {"status": mapped}
-            if getattr(eg, "error", ""):
-                patch["error_message"] = eg.error
-            if mapped in ("complete", "failed"):
-                patch["ended_at"] = datetime.now(timezone.utc).isoformat()
-            chosen_loc, size_val, dur_secs = extract_egress_file_metadata(eg)
-            if chosen_loc:
-                patch["file_location"] = chosen_loc
-            if size_val is not None:
-                patch["file_size_bytes"] = size_val
-            if dur_secs is not None:
-                patch["duration_seconds"] = dur_secs
+            admin_http = build_supabase_http_client()
             try:
+                admin_db = create_client(
+                    supabase_url,
+                    service_key,
+                    options=SyncClientOptions(httpx_client=admin_http),
+                )
+                mapped = EGRESS_STATUS_MAP.get(int(getattr(eg, "status", 0)), "active")
+                patch: dict[str, Any] = {"status": mapped}
+                if getattr(eg, "error", ""):
+                    patch["error_message"] = eg.error
+                if mapped in ("complete", "failed"):
+                    patch["ended_at"] = datetime.now(timezone.utc).isoformat()
+                chosen_loc, size_val, dur_secs = extract_egress_file_metadata(eg)
+                if chosen_loc:
+                    patch["file_location"] = chosen_loc
+                if size_val is not None:
+                    patch["file_size_bytes"] = size_val
+                if dur_secs is not None:
+                    patch["duration_seconds"] = dur_secs
                 admin_db.table("meeting_egresses").update(patch).eq(
                     "egress_id", egress_id
                 ).execute()
             except Exception:
                 logger.warning("Unable to persist LiveKit Egress webhook update")
+            finally:
+                admin_http.close()
 
     return {"received": True, "event": getattr(event, "event", "unknown")}
 
