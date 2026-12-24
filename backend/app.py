@@ -549,7 +549,10 @@ def _get_user_supabase_client(access_token: str):
         client = create_client(
             supabase_url,
             supabase_key,
-            options=SyncClientOptions(httpx_client=http_client),
+            options=SyncClientOptions(
+                httpx_client=http_client,
+                headers={"Authorization": f"Bearer {access_token}"},
+            ),
         )
         client.postgrest.auth(access_token)
         return client
@@ -2254,11 +2257,10 @@ async def task_details_endpoint(
     try:
         task_row = resolve_accessible_task(
             db=db,
-            admin_db=admin_db,
             task_id=task_id,
             user_id=user_id,
         )
-        details = list_task_comments_and_activity(db=admin_db or db, task_id=task_row["id"])
+        details = list_task_comments_and_activity(db=db, task_id=task_row["id"])
         return {"task": task_row, **details}
     finally:
         if admin_http is not None:
@@ -2282,12 +2284,11 @@ async def add_task_comment_endpoint(
     try:
         task_row = resolve_accessible_task(
             db=db,
-            admin_db=admin_db,
             task_id=task_id,
             user_id=user_id,
         )
         comment = add_task_comment(
-            db=admin_db or db,
+            db=db,
             task_id=task_row["id"],
             user_id=user_id,
             author_name=actor_name,

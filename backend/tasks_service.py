@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import re
 from typing import Any
 
@@ -10,6 +11,8 @@ from postgrest.exceptions import APIError as PostgrestAPIError
 from database import create_service_supabase_client
 from notifications_service import dispatch_notification
 from video_rooms_service import classify_postgrest_error
+
+logger = logging.getLogger("talk2track.tasks")
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -79,28 +82,67 @@ def _resolve_display_name(
     return fallback
 
 
+def _safe_diag_str(value: Any, max_len: int = 160) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).split())
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"eyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}(?:\.[A-Za-z0-9_-]+)?", "[REDACTED_JWT]", cleaned)
+    cleaned = re.sub(r"sb_(?:secret|publishable)_[A-Za-z0-9_-]+", "[REDACTED_KEY]", cleaned)
+    return cleaned[:max_len]
+
+
+def _raise_tasks_postgrest_error(
+    exc: PostgrestAPIError,
+    *,
+    operation: str,
+    user_id: str,
+    task_id: str | None = None,
+    client_mode: str = "user_jwt",
+) -> HTTPException:
+    code = str(getattr(exc, "code", "") or "").upper() or "unknown"
+    msg = _safe_diag_str(getattr(exc, "message", None))
+    hint = _safe_diag_str(getattr(exc, "hint", None))
+    logger.warning(
+        "Tasks DB error: op=%s client=%s user=%s task=%s code=%s message=%r hint=%r",
+        operation,
+        client_mode,
+        user_id,
+        task_id,
+        code,
+        msg,
+        hint,
+    )
+    return classify_postgrest_error(exc, "tasks")
+
+
 def resolve_accessible_task(
     *,
     db: Any,
-    admin_db: Any,
+    admin_db: Any = None,  # Retained for signature compatibility; reads use user JWT client + RLS.
     task_id: str,
     user_id: str,
 ) -> dict[str, Any]:
-    """Return task if caller is owner or assigned_to; raise 404 otherwise."""
+    """Return task via user-JWT RLS client if caller is owner or assigned_to; raise 404 otherwise."""
     cleaned_task_id = _clean_uuid(task_id)
     if not cleaned_task_id:
         raise HTTPException(status_code=400, detail="Invalid task ID.")
-    read_db = admin_db or db
     try:
         res = (
-            read_db.table("tasks")
+            db.table("tasks")
             .select("*")
             .eq("id", cleaned_task_id)
             .limit(1)
             .execute()
         )
     except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
+        raise _raise_tasks_postgrest_error(
+            exc,
+            operation="tasks.resolve_accessible",
+            user_id=user_id,
+            task_id=cleaned_task_id,
+        ) from exc
 
     rows = res.data or []
     if not rows:
@@ -258,12 +300,13 @@ async def handle_task_event_notifications(
                 details={"from": old_status, "to": new_status},
             )
             if new_status == "completed":
-                try:
-                    (admin_db or db).table("tasks").update(
-                        {"completed_at": datetime.now(timezone.utc).isoformat()}
-                    ).eq("id", task_id).execute()
-                except PostgrestAPIError:
-                    pass
+                if not task.get("completed_at"):
+                    try:
+                        db.table("tasks").update(
+                            {"completed_at": datetime.now(timezone.utc).isoformat()}
+                        ).eq("id", task_id).execute()
+                    except PostgrestAPIError:
+                        pass
                 notify_uid = owner_uid if owner_uid != user_id else user_id
                 notify_email = (
                     user_email
@@ -659,13 +702,12 @@ def list_accessible_tasks(
     admin_db: Any,
     user_id: str,
 ) -> list[dict[str, Any]]:
-    """Return tasks owned by or assigned to the authenticated user."""
-    read_db = admin_db or db
+    """Return tasks owned by or assigned to the authenticated user via RLS-enforced client."""
     merged: dict[str, dict[str, Any]] = {}
 
     try:
         owned_res = (
-            read_db.table("tasks")
+            db.table("tasks")
             .select("*")
             .eq("owner_id", user_id)
             .order("created_at", desc=True)
@@ -675,11 +717,15 @@ def list_accessible_tasks(
             if row.get("id"):
                 merged[str(row["id"])] = dict(row)
     except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
+        raise _raise_tasks_postgrest_error(
+            exc,
+            operation="tasks.list_accessible_owned",
+            user_id=user_id,
+        ) from exc
 
     try:
         assigned_res = (
-            read_db.table("tasks")
+            db.table("tasks")
             .select("*")
             .eq("assigned_to", user_id)
             .order("created_at", desc=True)
@@ -689,7 +735,11 @@ def list_accessible_tasks(
             if row.get("id"):
                 merged[str(row["id"])] = dict(row)
     except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
+        raise _raise_tasks_postgrest_error(
+            exc,
+            operation="tasks.list_accessible_assigned",
+            user_id=user_id,
+        ) from exc
 
     owner_cache: dict[str, str | None] = {}
     items = list(merged.values())
@@ -838,7 +888,11 @@ async def assign_workspace_task(
         )
         created_task = res.data
     except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
+        raise _raise_tasks_postgrest_error(
+            exc,
+            operation="tasks.assign_insert",
+            user_id=user_id,
+        ) from exc
 
     await handle_task_event_notifications(
         db=db,
@@ -854,25 +908,23 @@ async def assign_workspace_task(
 async def update_accessible_task_status(
     *,
     db: Any,
-    admin_db: Any,
+    admin_db: Any = None,  # Retained for compatibility; task writes enforce user JWT + RLS/trigger.
     task_id: str,
     user_id: str,
     user_email: str | None,
     actor_name: str,
     status: str,
 ) -> dict[str, Any]:
-    """Allow task owner or assignee to update status and trigger notifications."""
+    """Allow task owner or assignee to update status via user-JWT client and trigger notifications."""
     cleaned_status = status.strip().lower()
     if cleaned_status not in _VALID_TASK_STATUSES:
         raise HTTPException(status_code=422, detail="Invalid task status.")
 
     existing_task = resolve_accessible_task(
         db=db,
-        admin_db=admin_db,
         task_id=task_id,
         user_id=user_id,
     )
-    write_db = admin_db or db
     patch_payload: dict[str, Any] = {
         "status": cleaned_status,
         "completed_at": (
@@ -881,7 +933,7 @@ async def update_accessible_task_status(
     }
     try:
         res = (
-            write_db.table("tasks")
+            db.table("tasks")
             .update(patch_payload)
             .eq("id", existing_task["id"])
             .select("*")
@@ -890,7 +942,12 @@ async def update_accessible_task_status(
         )
         updated_task = res.data
     except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
+        raise _raise_tasks_postgrest_error(
+            exc,
+            operation="tasks.update_status",
+            user_id=user_id,
+            task_id=str(existing_task.get("id") or task_id),
+        ) from exc
 
     await handle_task_event_notifications(
         db=db,

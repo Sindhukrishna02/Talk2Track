@@ -1949,6 +1949,278 @@ class TestMultiUserTaskAssignment(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(denied.status_code, 404)
 
+    @patch("tasks_service.create_service_supabase_client", return_value=(None, None))
+    @patch("app.create_service_supabase_client")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_host_participant_updates_visibility_and_rejection_use_user_jwt_when_admin_db_fails(
+        self, mock_auth, mock_user_db, mock_admin_factory, _mock_task_admin
+    ):
+        host_uid = "11111111-1111-4111-8111-111111111111"
+        part1_uid = "22222222-2222-4222-8222-222222222222"
+        part2_uid = "33333333-3333-4333-8333-333333333333"
+        outsider_uid = "99999999-9999-4999-8999-999999999999"
+        task1_uid = "aaaa1111-1111-4111-8111-111111111111"
+        task2_uid = "bbbb2222-2222-4222-8222-222222222222"
+
+        class _RlsScopedTaskDB(FakeSupabaseDB):
+            def __init__(self, store, acting_uid):
+                super().__init__(store)
+                self.acting_uid = acting_uid
+                self.captured_updates = []
+
+            def table(self, name: str):
+                builder = super().table(name)
+                if name != "tasks":
+                    return builder
+
+                orig_execute = builder.execute
+                acting_uid = self.acting_uid
+                captured_updates = self.captured_updates
+
+                def _rls_execute():
+                    if builder._op == "update":
+                        captured_updates.append(dict(builder._payload or {}))
+                        builder._filters.append(("in", "id", {
+                            str(r["id"])
+                            for r in self.store.get("tasks", [])
+                            if r.get("owner_id") == acting_uid or r.get("assigned_to") == acting_uid
+                        }))
+                        return orig_execute()
+                    res = orig_execute()
+                    if isinstance(res.data, list):
+                        res.data = [
+                            r for r in res.data
+                            if r.get("owner_id") == acting_uid or r.get("assigned_to") == acting_uid
+                        ]
+                    elif isinstance(res.data, dict):
+                        if res.data.get("owner_id") != acting_uid and res.data.get("assigned_to") != acting_uid:
+                            res.data = None
+                    return res
+
+                builder.execute = _rls_execute
+                return builder
+
+        shared_store = {
+            "tasks": [
+                {
+                    "id": task1_uid,
+                    "owner_id": host_uid,
+                    "assigned_to": part1_uid,
+                    "assignee_name": "Participant One",
+                    "title": "Build auth",
+                    "description": "Protected description",
+                    "priority": "high",
+                    "status": "todo",
+                    "due_date": "2026-12-28",
+                    "created_at": "2026-12-24T10:00:00Z",
+                },
+                {
+                    "id": task2_uid,
+                    "owner_id": host_uid,
+                    "assigned_to": part2_uid,
+                    "assignee_name": "Participant Two",
+                    "title": "Build UI",
+                    "description": "Protected description 2",
+                    "priority": "medium",
+                    "status": "todo",
+                    "due_date": "2026-12-29",
+                    "created_at": "2026-12-24T10:01:00Z",
+                },
+            ]
+        }
+
+        # Admin client simulating broken/anon 42501 on tasks; endpoints must NOT depend on it.
+        failing_admin_db = MagicMock()
+        failing_admin_db.table.side_effect = PostgrestAPIError(
+            {"code": "42501", "message": "permission denied for table tasks"}
+        )
+        fake_http = MagicMock()
+        mock_admin_factory.return_value = (failing_admin_db, fake_http)
+
+        # 1. Host updates task2 status cleanly
+        host_db = _RlsScopedTaskDB(shared_store, host_uid)
+        mock_user_db.return_value = host_db
+        mock_auth.return_value = ("tok-host", host_uid, {"email": "host@example.com", "full_name": "Host"})
+        host_patch = await self.client.patch(
+            f"/api/tasks/{task2_uid}/status",
+            json={"status": "in_progress"},
+            headers={"Authorization": "Bearer tok-host"},
+        )
+        self.assertEqual(host_patch.status_code, 200)
+        self.assertEqual(host_patch.json()["task"]["status"], "in_progress")
+
+        # 2. Participant 1 sees only task1 and updates ONLY status + completed_at
+        part1_db = _RlsScopedTaskDB(shared_store, part1_uid)
+        mock_user_db.return_value = part1_db
+        mock_auth.return_value = ("tok-p1", part1_uid, {"email": "p1@example.com", "full_name": "Participant One"})
+
+        p1_list = await self.client.get("/api/tasks/accessible", headers={"Authorization": "Bearer tok-p1"})
+        self.assertEqual(p1_list.status_code, 200)
+        p1_tasks = p1_list.json()["tasks"]
+        self.assertEqual([t["id"] for t in p1_tasks], [task1_uid])
+        self.assertTrue(p1_tasks[0]["is_assigned_to_me"])
+
+        p1_patch = await self.client.patch(
+            f"/api/tasks/{task1_uid}/status",
+            json={"status": "completed"},
+            headers={"Authorization": "Bearer tok-p1"},
+        )
+        self.assertEqual(p1_patch.status_code, 200)
+        self.assertEqual(p1_patch.json()["task"]["status"], "completed")
+        self.assertIsNotNone(p1_patch.json()["task"]["completed_at"])
+        # Confirm protected columns were never included in the update payload
+        self.assertEqual(set(part1_db.captured_updates[0].keys()), {"status", "completed_at"})
+
+        # Participant 1 cannot update Participant 2's task
+        p1_cross = await self.client.patch(
+            f"/api/tasks/{task2_uid}/status",
+            json={"status": "completed"},
+            headers={"Authorization": "Bearer tok-p1"},
+        )
+        self.assertEqual(p1_cross.status_code, 404)
+
+        # 3. Participant 2 sees only task2 and can update its status
+        part2_db = _RlsScopedTaskDB(shared_store, part2_uid)
+        mock_user_db.return_value = part2_db
+        mock_auth.return_value = ("tok-p2", part2_uid, {"email": "p2@example.com", "full_name": "Participant Two"})
+
+        p2_list = await self.client.get("/api/tasks/accessible", headers={"Authorization": "Bearer tok-p2"})
+        self.assertEqual(p2_list.status_code, 200)
+        self.assertEqual([t["id"] for t in p2_list.json()["tasks"]], [task2_uid])
+
+        p2_patch = await self.client.patch(
+            f"/api/tasks/{task2_uid}/status",
+            json={"status": "completed"},
+            headers={"Authorization": "Bearer tok-p2"},
+        )
+        self.assertEqual(p2_patch.status_code, 200)
+
+        # 4. Unassigned 3rd user sees 0 tasks and is rejected from details and status updates
+        outsider_db = _RlsScopedTaskDB(shared_store, outsider_uid)
+        mock_user_db.return_value = outsider_db
+        mock_auth.return_value = ("tok-out", outsider_uid, {"email": "out@example.com", "full_name": "Outsider"})
+        out_list = await self.client.get("/api/tasks/accessible", headers={"Authorization": "Bearer tok-out"})
+        self.assertEqual(out_list.status_code, 200)
+        self.assertEqual(out_list.json()["tasks"], [])
+        out_patch = await self.client.patch(
+            f"/api/tasks/{task1_uid}/status",
+            json={"status": "todo"},
+            headers={"Authorization": "Bearer tok-out"},
+        )
+        self.assertEqual(out_patch.status_code, 404)
+        out_details = await self.client.get(
+            f"/api/tasks/{task1_uid}/details",
+            headers={"Authorization": "Bearer tok-out"},
+        )
+        self.assertEqual(out_details.status_code, 404)
+        self.assertGreaterEqual(fake_http.close.call_count, 5)
+
+    @patch("app.create_service_supabase_client", return_value=(None, None))
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_tasks_42501_logs_safe_operation_diagnostics_without_secrets(
+        self, mock_auth, mock_user_db, _mock_admin
+    ):
+        part_uid = "22222222-2222-4222-8222-222222222222"
+        task_uid = "aaaa1111-1111-4111-8111-111111111111"
+        mock_auth.return_value = ("tok-p1", part_uid, {"email": "p1@example.com", "full_name": "P1"})
+
+        class _Update42501DB(FakeSupabaseDB):
+            def table(self, name: str):
+                b = super().table(name)
+                if name == "tasks":
+                    orig_exec = b.execute
+
+                    def _exec():
+                        if b._op == "update":
+                            raise PostgrestAPIError(
+                                {
+                                    "code": "42501",
+                                    "message": "permission denied for token eyJhbGciOiJIUzI1NiJ9.payload.sig and sb_secret_supersecret",
+                                    "hint": "Verify RLS policy",
+                                }
+                            )
+                        return orig_exec()
+
+                    b.execute = _exec
+                return b
+
+        mock_user_db.return_value = _Update42501DB(
+            {
+                "tasks": [
+                    {
+                        "id": task_uid,
+                        "owner_id": "11111111-1111-4111-8111-111111111111",
+                        "assigned_to": part_uid,
+                        "title": "Blocked task",
+                        "status": "todo",
+                    }
+                ]
+            }
+        )
+
+        with self.assertLogs("talk2track.tasks", level="WARNING") as logs:
+            resp = await self.client.patch(
+                f"/api/tasks/{task_uid}/status",
+                json={"status": "in_progress"},
+                headers={"Authorization": "Bearer tok-p1"},
+            )
+
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("42501", resp.json()["detail"])
+        self.assertIn("multi_user_task_assignment.sql", resp.json()["detail"])
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("op=tasks.update_status", joined_logs)
+        self.assertIn("client=user_jwt", joined_logs)
+        self.assertIn("[REDACTED_JWT]", joined_logs)
+        self.assertIn("[REDACTED_KEY]", joined_logs)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", joined_logs)
+        self.assertNotIn("sb_secret_supersecret", joined_logs)
+
+    def test_service_client_rejects_non_admin_keys_and_strips_sb_secret_bearer(self):
+        import base64
+        import json as _json
+        import database
+
+        anon_payload = base64.urlsafe_b64encode(
+            _json.dumps({"role": "anon"}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        fake_anon_jwt = f"eyJhbGciOiJIUzI1NiJ9.{anon_payload}.sig"
+
+        for non_admin_key in ("sb_publishable_123", fake_anon_jwt):
+            with patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://example.supabase.co",
+                    "SUPABASE_SERVICE_ROLE_KEY": non_admin_key,
+                },
+                clear=False,
+            ):
+                c, http_c = database.create_service_supabase_client()
+                self.assertIsNone(c)
+                self.assertIsNone(http_c)
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://example.supabase.co",
+                "SUPABASE_SERVICE_ROLE_KEY": "sb_secret_test_key_123",
+            },
+            clear=False,
+        ):
+            c, http_c = database.create_service_supabase_client()
+            try:
+                self.assertIsNotNone(c)
+                pg_headers = {k.lower(): v for k, v in c.postgrest.headers.items()}
+                sess_headers = {k.lower(): v for k, v in c.postgrest.session.headers.items()}
+                self.assertNotIn("authorization", pg_headers)
+                self.assertNotIn("authorization", sess_headers)
+                self.assertEqual(pg_headers.get("apikey"), "sb_secret_test_key_123")
+            finally:
+                if http_c is not None:
+                    http_c.close()
+
 
 if __name__ == "__main__":
     unittest.main()

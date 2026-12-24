@@ -167,11 +167,16 @@ def classify_postgrest_error(exc: PostgrestAPIError, target: str) -> HTTPExcepti
     code = str(getattr(exc, "code", "") or "").upper()
     message = str(getattr(exc, "message", "") or "Database operation failed.")
     if code == "42501":
+        migration_doc = (
+            "supabase/multi_user_task_assignment.sql"
+            if target == "tasks"
+            else "supabase/video_conferencing.sql"
+        )
         return HTTPException(
             status_code=403,
             detail=(
                 f"Database permission denied (42501) on '{target}'. "
-                "Apply supabase/video_conferencing.sql in Supabase SQL Editor and verify RLS policies."
+                f"Apply {migration_doc} in Supabase SQL Editor and verify RLS policies."
             ),
         )
     if code in ("42P01", "PGRST205", "PGRST202"):
