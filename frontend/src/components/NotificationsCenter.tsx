@@ -17,6 +17,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { getValidAccessToken } from "@/lib/supabase/session";
 import {
   getNotificationsStatus,
   listNotifications,
@@ -32,6 +33,7 @@ function eventBadge(eventType: string) {
     case "task_overdue":
       return "bg-red-50 text-red-700 border-red-200";
     case "task_approaching":
+    case "deadline_approaching":
     case "meeting_reminder":
       return "bg-amber-50 text-amber-700 border-amber-200";
     case "task_completed":
@@ -55,15 +57,13 @@ export default function NotificationsCenter() {
   const [filter, setFilter] = useState<"all" | "unread">("all");
 
   const loadData = useCallback(async () => {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (!session) {
+    const token = await getValidAccessToken(supabase);
+    if (!token) {
       throw new Error("Session expired. Please sign in again.");
     }
     const [listRes, statusRes] = await Promise.all([
-      listNotifications({ accessToken: session.access_token }),
-      getNotificationsStatus({ accessToken: session.access_token }),
+      listNotifications({ accessToken: token }),
+      getNotificationsStatus({ accessToken: token }),
     ]);
     return { listRes, statusRes };
   }, [supabase]);
@@ -118,11 +118,9 @@ export default function NotificationsCenter() {
   async function handleMarkRead(id: string) {
     setError(null);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) throw new Error("Sign in required.");
-      await markNotificationRead({ accessToken: session.access_token, notificationId: id });
+      const token = await getValidAccessToken(supabase);
+      if (!token) throw new Error("Sign in required.");
+      await markNotificationRead({ accessToken: token, notificationId: id });
       setItems((prev) =>
         prev.map((item) =>
           item.id === id
@@ -138,11 +136,9 @@ export default function NotificationsCenter() {
   async function handleMarkAllRead() {
     setError(null);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) throw new Error("Sign in required.");
-      await markAllNotificationsRead({ accessToken: session.access_token });
+      const token = await getValidAccessToken(supabase);
+      if (!token) throw new Error("Sign in required.");
+      await markAllNotificationsRead({ accessToken: token });
       const now = new Date().toISOString();
       setItems((prev) => prev.map((item) => ({ ...item, is_read: true, read_at: now })));
       setNotice("All notifications marked as read.");
@@ -156,11 +152,9 @@ export default function NotificationsCenter() {
     setError(null);
     setNotice(null);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) throw new Error("Sign in required.");
-      const res = await runDueReminders({ accessToken: session.access_token });
+      const token = await getValidAccessToken(supabase);
+      if (!token) throw new Error("Sign in required.");
+      const res = await runDueReminders({ accessToken: token });
       setNotice(
         `Reminder scan complete: ${res.created} new alert${res.created === 1 ? "" : "s"} created (${res.overdue} overdue, ${res.approaching} approaching tasks, ${res.meetings} upcoming meetings).`
       );

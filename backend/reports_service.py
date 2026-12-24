@@ -142,7 +142,7 @@ async def generate_executive_report(
         project_params["id"] = f"eq.{scoped_project}"
 
     task_params: dict[str, str] = {
-        "select": "id,project_id,title,assigned_to,priority,status,due_date,created_at",
+        "select": "id,project_id,title,assigned_to,assignee_name,priority,status,due_date,created_at",
         "owner_id": f"eq.{user_id}",
         "limit": "300",
     }
@@ -221,7 +221,7 @@ async def generate_executive_report(
                     ),
                     "priority": t.get("priority"),
                     "due_date": t.get("due_date"),
-                    "assigned_to": t.get("assigned_to"),
+                    "assigned_to": t.get("assignee_name") or t.get("assigned_to"),
                 }
             )
 

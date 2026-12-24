@@ -55,16 +55,20 @@ import {
   analyzeTranscript,
   DecisionExtraction,
   EgressRecordingRow,
+  formatAssigneeOptionLabel,
   getAiStatus,
   getEgressRecordingDownloadUrl,
   getVoiceStatus,
+  listWorkspaceAssignees,
   notifyTaskEvent,
   RiskExtraction,
   transcribeAudioFile,
   transcribeEgressRecording,
   VoiceStatusResponse,
+  WorkspaceAssignee,
 } from "@/lib/api";
 import { createClient } from "@/lib/supabase/client";
+import { getValidAccessToken } from "@/lib/supabase/session";
 import {
   appendUniqueTranscriptSegment,
   fileExtensionForMime,
@@ -195,6 +199,7 @@ type DraftActionItem = {
   title: string;
   description: string;
   suggested_owner: string;
+  assigned_to: string;
   priority: "low" | "medium" | "high" | "urgent";
   due_date: string;
   project_id: string;
@@ -268,6 +273,7 @@ export default function LiveTranscription() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [existingTasks, setExistingTasks] = useState<ExistingTaskRecord[]>([]);
+  const [assignees, setAssignees] = useState<WorkspaceAssignee[]>([]);
   const [savedTranscripts, setSavedTranscripts] = useState<SavedTranscriptRecord[]>([]);
   const [insights, setInsights] = useState<SavedInsightRecord[]>([]);
   const [actionItems, setActionItems] = useState<ActionItemRecord[]>([]);
@@ -547,6 +553,7 @@ export default function LiveTranscription() {
           title: item.title,
           description: item.description || "",
           suggested_owner: item.suggested_owner || "",
+          assigned_to: "",
           priority: item.priority || "medium",
           due_date: item.due_date || "",
           project_id: item.project_id || "",
@@ -561,15 +568,21 @@ export default function LiveTranscription() {
     setLoadingWorkspace(true);
     setError("");
     try {
-      const [wsData, aiRes, voiceRes] = await Promise.all([
+      const [wsData, aiRes, voiceRes, freshToken] = await Promise.all([
         fetchWorkspaceData(),
         getAiStatus().catch(() => null),
         getVoiceStatus().catch(() => null),
+        getValidAccessToken(supabase).catch(() => null),
       ]);
       applyWorkspaceData(wsData);
       setAiStatus(aiRes);
       setVoiceStatus(voiceRes);
       setBackendOffline(!aiRes && !voiceRes);
+      if (freshToken) {
+        listWorkspaceAssignees({ accessToken: freshToken })
+          .then((res) => setAssignees(res.assignees || []))
+          .catch(() => {});
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Unable to load workspace data."
@@ -577,7 +590,7 @@ export default function LiveTranscription() {
     } finally {
       setLoadingWorkspace(false);
     }
-  }, [applyWorkspaceData, fetchWorkspaceData]);
+  }, [applyWorkspaceData, fetchWorkspaceData, supabase]);
 
   useEffect(() => {
     let active = true;
@@ -585,13 +598,21 @@ export default function LiveTranscription() {
       fetchWorkspaceData(),
       getAiStatus().catch(() => null),
       getVoiceStatus().catch(() => null),
+      getValidAccessToken(supabase).catch(() => null),
     ])
-      .then(([wsData, aiRes, voiceRes]) => {
+      .then(([wsData, aiRes, voiceRes, freshToken]) => {
         if (!active) return;
         applyWorkspaceData(wsData);
         setAiStatus(aiRes);
         setVoiceStatus(voiceRes);
         setBackendOffline(!aiRes && !voiceRes);
+        if (freshToken) {
+          listWorkspaceAssignees({ accessToken: freshToken })
+            .then((res) => {
+              if (active) setAssignees(res.assignees || []);
+            })
+            .catch(() => {});
+        }
       })
       .catch((err) => {
         if (!active) return;
@@ -606,7 +627,7 @@ export default function LiveTranscription() {
     return () => {
       active = false;
     };
-  }, [applyWorkspaceData, fetchWorkspaceData]);
+  }, [applyWorkspaceData, fetchWorkspaceData, supabase]);
 
   // Clean up media & preview URLs on unmount
   useEffect(() => {
@@ -1497,8 +1518,14 @@ export default function LiveTranscription() {
 
     const projectId = (draft?.project_id ?? item.project_id ?? "").trim() || null;
     const fp = normalizeTextFingerprint(title) || title.toLowerCase();
+    const assignedTo = (draft?.assigned_to ?? "").trim() || null;
+    const selectedMember = assignedTo
+      ? assignees.find((a) => a.user_id === assignedTo)
+      : undefined;
     const suggestedOwner =
-      (draft?.suggested_owner ?? item.suggested_owner ?? "").trim() || null;
+      (draft?.suggested_owner ?? item.suggested_owner ?? "").trim() ||
+      selectedMember?.display_name ||
+      null;
     const dueDate = normalizeIsoDate(draft?.due_date ?? item.due_date);
     const priority = draft?.priority ?? item.priority ?? "medium";
 
@@ -1577,6 +1604,7 @@ export default function LiveTranscription() {
         .insert({
           ...baseTaskInsert,
           source_meeting_id: item.meeting_id,
+          assigned_to: assignedTo,
           assignee_name: suggestedOwner,
         })
         .select("id,project_id,title,status")
@@ -1595,10 +1623,10 @@ export default function LiveTranscription() {
 
       if (insertErr) throw insertErr;
 
-      const { data: sessionRes } = await supabase.auth.getSession();
-      if (sessionRes.session?.access_token) {
+      const freshToken = await getValidAccessToken(supabase);
+      if (freshToken) {
         await notifyTaskEvent({
-          accessToken: sessionRes.session.access_token,
+          accessToken: freshToken,
           taskId: createdTask.id,
         }).catch(() => undefined);
       }
@@ -3006,6 +3034,7 @@ export default function LiveTranscription() {
                           title: item.title,
                           description: item.description || "",
                           suggested_owner: item.suggested_owner || "",
+                          assigned_to: "",
                           priority: item.priority || "medium",
                           due_date: item.due_date || "",
                           project_id: item.project_id || "",
@@ -3076,17 +3105,43 @@ export default function LiveTranscription() {
                                   className="w-full rounded-lg border border-white/10 bg-[#151c30] px-3 py-2 text-xs text-white outline-none focus:border-blue-400"
                                 />
                                 <div className="grid gap-2 sm:grid-cols-4">
-                                  <input
-                                    type="text"
-                                    placeholder="Suggested owner"
-                                    value={draft.suggested_owner}
-                                    onChange={(e) =>
-                                      updateDraft(item.id, {
-                                        suggested_owner: e.target.value,
-                                      })
-                                    }
-                                    className="rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1.5 text-xs text-white outline-none"
-                                  />
+                                  <div className="space-y-1">
+                                    <select
+                                      aria-label="Assign participant account"
+                                      value={draft.assigned_to}
+                                      onChange={(e) => {
+                                        const nextUid = e.target.value;
+                                        const chosen = assignees.find(
+                                          (a) => a.user_id === nextUid
+                                        );
+                                        updateDraft(item.id, {
+                                          assigned_to: nextUid,
+                                          suggested_owner: chosen
+                                            ? chosen.display_name
+                                            : draft.suggested_owner,
+                                        });
+                                      }}
+                                      className="w-full rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1.5 text-xs text-white outline-none"
+                                    >
+                                      <option value="">Unassigned / Custom</option>
+                                      {assignees.map((a) => (
+                                        <option key={a.user_id} value={a.user_id}>
+                                          {formatAssigneeOptionLabel(a)}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <input
+                                      type="text"
+                                      placeholder="Owner name"
+                                      value={draft.suggested_owner}
+                                      onChange={(e) =>
+                                        updateDraft(item.id, {
+                                          suggested_owner: e.target.value,
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1 text-[11px] text-white outline-none"
+                                    />
+                                  </div>
                                   <select
                                     value={draft.project_id}
                                     onChange={(e) =>

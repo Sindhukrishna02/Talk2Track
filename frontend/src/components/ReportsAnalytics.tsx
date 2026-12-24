@@ -210,7 +210,7 @@ export default function ReportsAnalytics() {
       supabase
         .from("tasks")
         .select(
-          "id,project_id,title,description,assigned_to,priority,status,due_date,created_at"
+          "id,project_id,title,description,assigned_to,assignee_name,priority,status,due_date,created_at"
         )
         .order("created_at", { ascending: false }),
       supabase

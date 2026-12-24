@@ -4,8 +4,13 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, Copy, Pencil, Plus, RefreshCw, Trash2, Video } from "lucide-react";
+import { ArrowLeft, Check, Copy, Pencil, Plus, RefreshCw, Trash2, Video } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import {
+  buildMeetingInviteUrl,
+  buildMeetingJoinPath,
+  copyTextToClipboard,
+} from "@/lib/clipboard";
 import {
   fetchWithFreshAuth,
   type SupabaseAuthClientLike,
@@ -219,6 +224,35 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
     url: string;
     roomName: string;
   } | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!copiedKey) return;
+    const timer = window.setTimeout(() => {
+      setCopiedKey(null);
+    }, 2500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [copiedKey]);
+
+  async function handleCopyLink(url: string | null, key: string) {
+    if (!url) {
+      setCopiedKey(null);
+      setError("Meeting invitation link is unavailable.");
+      return;
+    }
+
+    const ok = await copyTextToClipboard(url);
+    if (!ok) {
+      setCopiedKey(null);
+      setError("Unable to copy the link. Please copy it manually.");
+      return;
+    }
+
+    setError("");
+    setCopiedKey(key);
+  }
 
   const fetchWorkspaceRows = useCallback(async () => {
     const { data: userData } = await supabase.auth.getUser();
@@ -394,12 +428,17 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
         );
       }
 
-      if (!result?.invite_url || !result?.room_name) {
+      const resolvedInviteUrl = buildMeetingInviteUrl({
+        inviteCode: result?.invite_code,
+        inviteUrl: result?.invite_url,
+      });
+
+      if (!resolvedInviteUrl || !result?.room_name) {
         throw new Error("The server response is missing the invitation link.");
       }
 
       setVideoInvite({
-        url: result.invite_url,
+        url: resolvedInviteUrl,
         roomName: result.room_name,
       });
 
@@ -709,11 +748,7 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
 
             <div className="mt-3 flex flex-wrap gap-2">
               <Link
-                href={
-                  videoInvite.url.startsWith("http")
-                    ? new URL(videoInvite.url).pathname
-                    : videoInvite.url
-                }
+                href={buildMeetingJoinPath(videoInvite.url) || "/meetings"}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
               >
                 <Video size={15} /> Join Video Room
@@ -721,14 +756,11 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
 
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(videoInvite.url).catch(() => {
-                    setError("Unable to copy the link. Please copy it manually.");
-                  });
-                }}
-                className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white"
+                onClick={() => void handleCopyLink(videoInvite.url, "banner")}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800"
               >
-                Copy Invitation Link
+                {copiedKey === "banner" ? <Check size={15} /> : <Copy size={15} />}
+                {copiedKey === "banner" ? "Link copied!" : "Copy Invitation Link"}
               </button>
             </div>
           </div>
@@ -770,33 +802,39 @@ export default function WorkspaceManager({ kind }: { kind: Kind }) {
 
                 <div className="flex flex-wrap gap-2">
                   {kind === "meetings" &&
-                    typeof r.meeting_link === "string" &&
-                    r.meeting_link.startsWith("/join/") && (
-                      <>
-                        {r.status !== "completed" && r.status !== "cancelled" && (
-                          <Link
-                            href={r.meeting_link}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                    (() => {
+                      const rawMeetingLink =
+                        typeof r.meeting_link === "string" ? r.meeting_link : null;
+                      const joinPath = buildMeetingJoinPath(rawMeetingLink);
+                      const fullInviteUrl = buildMeetingInviteUrl({
+                        meetingLink: rawMeetingLink,
+                      });
+                      if (!joinPath || !fullInviteUrl) return null;
+                      return (
+                        <>
+                          {r.status !== "completed" && r.status !== "cancelled" && (
+                            <Link
+                              href={joinPath}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                            >
+                              <Video size={14} /> Join Video
+                            </Link>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyLink(fullInviteUrl, r.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border px-3 py-2 text-xs text-slate-700 hover:bg-slate-50"
                           >
-                            <Video size={14} /> Join Video
-                          </Link>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const fullUrl = `${window.location.origin}${r.meeting_link}`;
-                            void navigator.clipboard.writeText(fullUrl).catch(() => {
-                              setError(
-                                "Unable to copy the link. Please copy it manually."
-                              );
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 rounded-lg border px-3 py-2 text-xs text-slate-700 hover:bg-slate-50"
-                        >
-                          <Copy size={14} /> Copy Invite
-                        </button>
-                      </>
-                    )}
+                            {copiedKey === r.id ? (
+                              <Check size={14} className="text-emerald-600" />
+                            ) : (
+                              <Copy size={14} />
+                            )}
+                            {copiedKey === r.id ? "Link copied!" : "Copy Invite"}
+                          </button>
+                        </>
+                      );
+                    })()}
 
                   <button
                     onClick={() => editItem(r)}

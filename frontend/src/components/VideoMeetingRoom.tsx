@@ -27,6 +27,7 @@ import {
   ArrowLeft,
   Captions,
   Check,
+  CheckSquare,
   Clock3,
   Copy,
   Crown,
@@ -44,6 +45,7 @@ import {
   PencilRuler,
   PhoneOff,
   Power,
+  RefreshCw,
   Send,
   Settings,
   Shield,
@@ -67,24 +69,32 @@ import MeetingSettingsModal, {
 } from "@/components/meeting/MeetingSettingsModal";
 import ScreenAnnotationOverlay from "@/components/meeting/ScreenAnnotationOverlay";
 import {
+  AccessibleTaskRow,
   admitVideoParticipant,
+  assignWorkspaceTask,
   EgressCapabilityStatus,
   endVideoRoom,
+  formatAssigneeOptionLabel,
   getRoomRecordingStatus,
   getVideoRoomParticipants,
   getVideoRoomStatus,
   joinVideoRoom,
+  listAccessibleTasks,
+  listWorkspaceAssignees,
   muteVideoParticipant,
   rejectVideoParticipant,
   removeVideoParticipant,
   setRoomParticipantPermissions,
   startRoomRecording,
   stopRoomRecording,
+  updateAccessibleTaskStatus,
   validateVideoInvite,
   VideoParticipantRow,
   VideoRoomInviteInfo,
+  WorkspaceAssignee,
 } from "@/lib/api";
 import { createClient } from "@/lib/supabase/client";
+import { buildMeetingInviteUrl, copyTextToClipboard } from "@/lib/clipboard";
 import {
   getValidAccessToken,
   type SupabaseAuthClientLike,
@@ -102,7 +112,7 @@ type Phase =
   | "in_room"
   | "left";
 
-type ActiveSidebar = "none" | "participants" | "chat" | "breakout";
+type ActiveSidebar = "none" | "participants" | "chat" | "breakout" | "tasks";
 
 type FloatingReaction = {
   id: string;
@@ -189,11 +199,14 @@ export default function VideoMeetingRoom({ inviteCode }: { inviteCode: string })
     let active = true;
     async function init() {
       try {
-        const [{ data: userData, error: userErr }, { data: sessionData }] =
-          await Promise.all([supabase.auth.getUser(), supabase.auth.getSession()]);
+        const [{ data: userData, error: userErr }, freshToken] =
+          await Promise.all([
+            supabase.auth.getUser(),
+            getValidAccessToken(supabase as unknown as SupabaseAuthClientLike),
+          ]);
         if (!active) return;
 
-        if (userErr || !userData.user || !sessionData.session?.access_token) {
+        if (userErr || !userData.user || !freshToken) {
           router.replace(`/login?next=${encodeURIComponent(`/join/${inviteCode}`)}`);
           return;
         }
@@ -204,7 +217,7 @@ export default function VideoMeetingRoom({ inviteCode }: { inviteCode: string })
           "Participant";
 
         const info = await validateVideoInvite({
-          accessToken: sessionData.session.access_token,
+          accessToken: freshToken,
           inviteCode,
         });
         if (!active) return;
@@ -820,8 +833,28 @@ function ActiveMeetingStage({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [sidebar, setSidebar] = useState<ActiveSidebar>("none");
+  const [roomAssignees, setRoomAssignees] = useState<WorkspaceAssignee[]>([]);
+  const [roomTasks, setRoomTasks] = useState<AccessibleTaskRow[]>([]);
+  const [tasksLoading, setTasksLoading] = useState(false);
+  const [assigningTask, setAssigningTask] = useState(false);
+  const [taskPanelError, setTaskPanelError] = useState("");
+  const [taskPanelNotice, setTaskPanelNotice] = useState("");
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDescription, setNewTaskDescription] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState("medium");
+  const [newTaskDueDate, setNewTaskDueDate] = useState("");
+  const [newTaskAssigneeId, setNewTaskAssigneeId] = useState("");
   const [controlError, setControlError] = useState("");
   const [copiedInvite, setCopiedInvite] = useState(false);
+  useEffect(() => {
+    if (!copiedInvite) return;
+    const timer = window.setTimeout(() => {
+      setCopiedInvite(false);
+    }, 2500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [copiedInvite]);
   const [meetingSeconds, setMeetingSeconds] = useState(0);
   const [endingMeeting, setEndingMeeting] = useState(false);
 
@@ -972,6 +1005,126 @@ function ActiveMeetingStage({
     "room_controls",
     handleRoomControlMessage
   );
+
+  const refreshMeetingTasks = useCallback(async () => {
+    const token = await getFreshAccessToken();
+    if (!token) return;
+    setTasksLoading(true);
+    setTaskPanelError("");
+    try {
+      const [assigneesRes, tasksRes] = await Promise.all([
+        listWorkspaceAssignees({ accessToken: token, roomId }),
+        listAccessibleTasks({ accessToken: token }),
+      ]);
+      setRoomAssignees(assigneesRes.assignees || []);
+      const filtered = (tasksRes.tasks || []).filter((t) =>
+        meetingId ? t.source_meeting_id === meetingId : true
+      );
+      setRoomTasks(filtered);
+    } catch (err) {
+      setTaskPanelError(
+        err instanceof Error ? err.message : "Unable to load meeting tasks."
+      );
+    } finally {
+      setTasksLoading(false);
+    }
+  }, [getFreshAccessToken, meetingId, roomId]);
+
+  useEffect(() => {
+    if (sidebar !== "tasks") return;
+    let active = true;
+    void (async () => {
+      const token = await getFreshAccessToken();
+      if (!active || !token) return;
+      setTasksLoading(true);
+      setTaskPanelError("");
+      try {
+        const [assigneesRes, tasksRes] = await Promise.all([
+          listWorkspaceAssignees({ accessToken: token, roomId }),
+          listAccessibleTasks({ accessToken: token }),
+        ]);
+        if (!active) return;
+        setRoomAssignees(assigneesRes.assignees || []);
+        const filtered = (tasksRes.tasks || []).filter((t) =>
+          meetingId ? t.source_meeting_id === meetingId : true
+        );
+        setRoomTasks(filtered);
+      } catch (err) {
+        if (!active) return;
+        setTaskPanelError(
+          err instanceof Error ? err.message : "Unable to load meeting tasks."
+        );
+      } finally {
+        if (active) setTasksLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [sidebar, participants.length, getFreshAccessToken, meetingId, roomId]);
+
+  async function handleAssignMeetingTask(e: FormEvent) {
+    e.preventDefault();
+    if (!newTaskTitle.trim() || assigningTask) return;
+    setAssigningTask(true);
+    setTaskPanelError("");
+    setTaskPanelNotice("");
+    try {
+      const token = await getFreshAccessToken();
+      if (!token) throw new Error("Session expired. Refresh and sign in again.");
+      const selectedAssignee = newTaskAssigneeId
+        ? roomAssignees.find((a) => a.user_id === newTaskAssigneeId)
+        : undefined;
+      const res = await assignWorkspaceTask({
+        accessToken: token,
+        title: newTaskTitle.trim(),
+        description: newTaskDescription.trim(),
+        priority: newTaskPriority,
+        status: "todo",
+        due_date: newTaskDueDate || null,
+        source_meeting_id: meetingId,
+        room_id: roomId,
+        assigned_to: selectedAssignee?.user_id || null,
+        assignee_name: selectedAssignee?.display_name || null,
+      });
+      setRoomTasks((prev) => [res.task, ...prev.filter((t) => t.id !== res.task.id)]);
+      setNewTaskTitle("");
+      setNewTaskDescription("");
+      setNewTaskDueDate("");
+      setNewTaskAssigneeId("");
+      setTaskPanelNotice(
+        selectedAssignee
+          ? `Assigned "${res.task.title}" to ${selectedAssignee.display_name}.`
+          : `Created meeting task "${res.task.title}".`
+      );
+    } catch (err) {
+      setTaskPanelError(
+        err instanceof Error ? err.message : "Unable to assign task."
+      );
+    } finally {
+      setAssigningTask(false);
+    }
+  }
+
+  async function handleMeetingTaskStatus(taskId: string, nextStatus: string) {
+    setTaskPanelError("");
+    try {
+      const token = await getFreshAccessToken();
+      if (!token) throw new Error("Session expired.");
+      const res = await updateAccessibleTaskStatus({
+        accessToken: token,
+        taskId,
+        status: nextStatus,
+      });
+      setRoomTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, ...res.task } : t))
+      );
+    } catch (err) {
+      setTaskPanelError(
+        err instanceof Error ? err.message : "Unable to update task status."
+      );
+    }
+  }
 
   useEffect(() => {
     const onFsChange = () => {
@@ -1311,12 +1464,23 @@ function ActiveMeetingStage({
     }
   }
 
-  function handleCopyInvite() {
-    const url = `${window.location.origin}/join/${inviteCode}`;
-    void navigator.clipboard.writeText(url).then(() => {
-      setCopiedInvite(true);
-      window.setTimeout(() => setCopiedInvite(false), 2000);
-    });
+  async function handleCopyInvite() {
+    const url = buildMeetingInviteUrl({ inviteCode });
+    if (!url) {
+      setCopiedInvite(false);
+      setControlError("Meeting invitation link is unavailable.");
+      return;
+    }
+
+    const ok = await copyTextToClipboard(url);
+    if (!ok) {
+      setCopiedInvite(false);
+      setControlError("Unable to copy the link. Please copy it manually.");
+      return;
+    }
+
+    setControlError("");
+    setCopiedInvite(true);
   }
 
   function handleSendReaction(emoji: string) {
@@ -1515,11 +1679,11 @@ function ActiveMeetingStage({
           </button>
           <button
             type="button"
-            onClick={handleCopyInvite}
+            onClick={() => void handleCopyInvite()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#151c30] px-3 py-1.5 text-xs font-semibold text-gray-200 hover:border-indigo-400/50 hover:text-white"
           >
             {copiedInvite ? <Check size={13} /> : <Copy size={13} />}
-            {copiedInvite ? "Copied" : "Copy Invite"}
+            {copiedInvite ? "Link copied!" : "Copy Invite"}
           </button>
         </div>
       </header>
@@ -1946,6 +2110,187 @@ function ActiveMeetingStage({
             onClose={() => setSidebar("none")}
           />
         )}
+
+        {sidebar === "tasks" && (
+          <aside className="flex w-full shrink-0 flex-col border-l border-white/10 bg-[#111827] sm:w-88">
+            <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+              <h2 className="flex items-center gap-2 text-sm font-bold">
+                <CheckSquare size={16} className="text-indigo-400" />
+                Meeting Tasks
+              </h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void refreshMeetingTasks()}
+                  disabled={tasksLoading}
+                  className="text-gray-400 hover:text-white disabled:opacity-50"
+                  title="Refresh meeting tasks and participants"
+                >
+                  <RefreshCw size={14} className={tasksLoading ? "animate-spin" : ""} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebar("none")}
+                  className="text-gray-400 hover:text-white"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-4">
+              {taskPanelError && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+                  {taskPanelError}
+                </div>
+              )}
+              {taskPanelNotice && (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+                  {taskPanelNotice}
+                </div>
+              )}
+
+              {isHost && (
+                <form
+                  onSubmit={handleAssignMeetingTask}
+                  className="space-y-2.5 rounded-xl border border-white/10 bg-[#0b1020] p-3"
+                >
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                    Assign Task to Participant
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    value={newTaskTitle}
+                    onChange={(e) => setNewTaskTitle(e.target.value)}
+                    placeholder="Task title *"
+                    className="w-full rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-400"
+                  />
+                  <textarea
+                    rows={2}
+                    value={newTaskDescription}
+                    onChange={(e) => setNewTaskDescription(e.target.value)}
+                    placeholder="Instructions or acceptance criteria"
+                    className="w-full rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-400"
+                  />
+                  <select
+                    value={newTaskAssigneeId}
+                    onChange={(e) => setNewTaskAssigneeId(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#151c30] px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-400"
+                  >
+                    <option value="">Unassigned (meeting note)</option>
+                    {roomAssignees.map((a) => (
+                      <option key={a.user_id} value={a.user_id}>
+                        {formatAssigneeOptionLabel(a)}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={newTaskPriority}
+                      onChange={(e) => setNewTaskPriority(e.target.value)}
+                      className="rounded-lg border border-white/10 bg-[#151c30] px-2 py-1.5 text-xs text-white outline-none"
+                    >
+                      <option value="low">Low priority</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="urgent">Urgent</option>
+                    </select>
+                    <input
+                      type="date"
+                      value={newTaskDueDate}
+                      onChange={(e) => setNewTaskDueDate(e.target.value)}
+                      className="rounded-lg border border-white/10 bg-[#151c30] px-2 py-1.5 text-xs text-white outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={assigningTask || !newTaskTitle.trim()}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {assigningTask ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <CheckSquare size={13} />
+                    )}
+                    Assign Task
+                  </button>
+                </form>
+              )}
+
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                    Meeting Tasks ({roomTasks.length})
+                  </p>
+                  <Link
+                    href="/tasks"
+                    target="_blank"
+                    className="text-[11px] font-medium text-indigo-400 hover:underline"
+                  >
+                    Open Tasks Board
+                  </Link>
+                </div>
+
+                {tasksLoading && roomTasks.length === 0 ? (
+                  <p className="rounded-xl border border-white/10 bg-[#0b1020] p-3 text-center text-xs text-gray-400">
+                    Loading meeting tasks...
+                  </p>
+                ) : roomTasks.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-white/10 bg-[#0b1020] p-3 text-center text-xs text-gray-400">
+                    {isHost
+                      ? "Assign tasks above during the discussion — assigned team members will see them immediately in their Tasks page."
+                      : "No tasks assigned to you for this meeting yet."}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {roomTasks.map((t) => (
+                      <div
+                        key={t.id}
+                        className="rounded-xl border border-white/10 bg-[#0b1020] p-3 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="font-semibold text-white">{t.title}</p>
+                          <span className="shrink-0 rounded-full bg-white/10 px-2 py-0.5 text-[10px] capitalize text-gray-200">
+                            {t.priority}
+                          </span>
+                        </div>
+                        {t.description && (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-gray-400">
+                            {t.description}
+                          </p>
+                        )}
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-300">
+                          <span>
+                            Assignee: {t.assignee_name || "Unassigned"}
+                            {t.is_assigned_to_me ? " (You)" : ""}
+                          </span>
+                          {t.due_date && (
+                            <span className="text-gray-400">
+                              Due {t.due_date.slice(0, 10)}
+                            </span>
+                          )}
+                        </div>
+                        <select
+                          aria-label={`Status for ${t.title}`}
+                          value={t.status || "todo"}
+                          onChange={(e) =>
+                            void handleMeetingTaskStatus(t.id, e.target.value)
+                          }
+                          className="mt-2 w-full rounded-lg border border-white/10 bg-[#151c30] px-2 py-1 text-[11px] text-white outline-none"
+                        >
+                          <option value="todo">To do</option>
+                          <option value="in_progress">In progress</option>
+                          <option value="completed">Completed</option>
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
       </div>
 
       <LiveCaptionsController
@@ -2120,6 +2465,19 @@ function ActiveMeetingStage({
         >
           <Layers size={15} />
           <span className="hidden xl:inline">Breakouts</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSidebar((s) => (s === "tasks" ? "none" : "tasks"))}
+          className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-semibold transition ${
+            sidebar === "tasks"
+              ? "bg-indigo-600 text-white"
+              : "bg-white/10 text-white hover:bg-white/20"
+          }`}
+        >
+          <CheckSquare size={15} />
+          <span className="hidden xl:inline">Tasks</span>
         </button>
 
         <button

@@ -38,6 +38,25 @@ def build_supabase_client_options(*, force_ipv4: bool = False) -> SyncClientOpti
     return SyncClientOptions(httpx_client=build_supabase_http_client(force_ipv4=force_ipv4))
 
 
+def create_service_supabase_client(*, force_ipv4: bool = False) -> tuple[Client | None, httpx.Client | None]:
+    """Create an HTTP/1.1 Supabase service-role client when configured. Caller must close httpx_client."""
+    service_key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+    url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    if not service_key or not url:
+        return None, None
+    http_client = build_supabase_http_client(force_ipv4=force_ipv4)
+    try:
+        client = create_client(
+            url,
+            service_key,
+            options=SyncClientOptions(httpx_client=http_client),
+        )
+        return client, http_client
+    except Exception:
+        http_client.close()
+        return None, None
+
+
 supabase: Client | None = None
 
 if SUPABASE_URL and SUPABASE_KEY:

@@ -115,8 +115,13 @@ class _FakeQueryBuilder:
                             and existing.get("dedupe_key") == dedupe
                         ):
                             raise PostgrestAPIError({"code": "23505", "message": "duplicate key"})
+                row_id = (
+                    f"00000000-0000-4000-8000-{len(rows) + 1:012d}"
+                    if self.table_name == "tasks"
+                    else f"{self.table_name}-{len(rows) + 1}"
+                )
                 inserted = {
-                    "id": f"{self.table_name}-{len(rows) + 1}",
+                    "id": row_id,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     **item,
                 }
@@ -133,7 +138,9 @@ class _FakeQueryBuilder:
                 if self._matches(row):
                     row.update(self._payload)
                     updated.append(row)
-            return SimpleNamespace(data=updated)
+            return SimpleNamespace(
+                data=updated[0] if self._single and updated else updated
+            )
 
         matched = [r for r in rows if self._matches(r)]
         if self._order_by is not None:
@@ -1664,6 +1671,283 @@ class TestRecordingsAndNotificationsAPI(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(cap["configured"])
             self.assertIn("EGRESS_S3_SECRET", cap["missing_env"])
             self.assertNotIn("SUPAS3ACCESS_DO_NOT_LEAK", str(cap))
+
+
+class TestMultiUserTaskAssignment(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=backend_app.app),
+            base_url="http://testserver",
+        )
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+
+    async def test_notifications_route_to_assignee_and_completion_to_owner(self):
+        host_uid = "11111111-1111-4111-8111-111111111111"
+        member_uid = "22222222-2222-4222-8222-222222222222"
+        db = FakeSupabaseDB(
+            {
+                "tasks": [
+                    {
+                        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                        "owner_id": host_uid,
+                        "assigned_to": member_uid,
+                        "assignee_name": "Priya",
+                        "title": "Build backend API",
+                        "due_date": "2026-12-30",
+                        "status": "todo",
+                        "priority": "high",
+                    }
+                ]
+            }
+        )
+        task = db.store["tasks"][0]
+
+        with patch("tasks_service.create_service_supabase_client", return_value=(None, None)):
+            await tasks_service.handle_task_event_notifications(
+                db=db,
+                user_id=host_uid,
+                user_email="host@example.com",
+                actor_name="Host",
+                task=task,
+                previous_task=None,
+            )
+
+        self.assertEqual(len(db.store["notifications"]), 1)
+        self.assertEqual(db.store["notifications"][0]["user_id"], member_uid)
+        self.assertEqual(db.store["notifications"][0]["event_type"], "task_assigned")
+        self.assertIn('Host assigned "Build backend API" to you', db.store["notifications"][0]["message"])
+
+        completed_task = {**task, "status": "completed"}
+        with patch("tasks_service.create_service_supabase_client", return_value=(None, None)):
+            await tasks_service.handle_task_event_notifications(
+                db=db,
+                user_id=member_uid,
+                user_email="priya@example.com",
+                actor_name="Priya",
+                task=completed_task,
+                previous_task=task,
+            )
+
+        completed_notifs = [
+            n for n in db.store["notifications"] if n["event_type"] == "task_completed"
+        ]
+        self.assertEqual(len(completed_notifs), 1)
+        self.assertEqual(completed_notifs[0]["user_id"], host_uid)
+        self.assertIn("marked completed by Priya", completed_notifs[0]["message"])
+
+    async def test_due_reminders_alert_assignee_and_delegating_host(self):
+        host_uid = "11111111-1111-4111-8111-111111111111"
+        member_uid = "22222222-2222-4222-8222-222222222222"
+        overdue_day = (date.today() - timedelta(days=1)).isoformat()
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+        db = FakeSupabaseDB(
+            {
+                "tasks": [
+                    {
+                        "id": "t-delegated-overdue",
+                        "owner_id": host_uid,
+                        "assigned_to": member_uid,
+                        "assignee_name": "Kiran",
+                        "title": "Finalize architecture slides",
+                        "due_date": overdue_day,
+                        "status": "in_progress",
+                        "priority": "high",
+                    },
+                    {
+                        "id": "t-assigned-soon",
+                        "owner_id": host_uid,
+                        "assigned_to": member_uid,
+                        "assignee_name": "Kiran",
+                        "title": "Prepare live demo",
+                        "due_date": tomorrow,
+                        "status": "todo",
+                        "priority": "medium",
+                    },
+                ]
+            }
+        )
+
+        member_scan = await notifications_service.scan_user_due_reminders(
+            db=db,
+            user_id=member_uid,
+            user_email="kiran@example.com",
+        )
+        self.assertEqual(member_scan["overdue"], 1)
+        self.assertEqual(member_scan["approaching"], 1)
+
+        host_scan = await notifications_service.scan_user_due_reminders(
+            db=db,
+            user_id=host_uid,
+            user_email="host@example.com",
+        )
+        self.assertEqual(host_scan["overdue"], 1)
+        host_notifs = [n for n in db.store["notifications"] if n["user_id"] == host_uid]
+        self.assertTrue(any("Overdue team task:" in n["title"] for n in host_notifs))
+        self.assertTrue(any("assigned to Kiran" in n["message"] for n in host_notifs))
+
+    @patch("app.create_service_supabase_client")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_workspace_assignees_disambiguates_similar_names_and_enforces_room_auth(
+        self, mock_auth, mock_user_db, mock_admin_factory
+    ):
+        host_uid = "11111111-1111-4111-8111-111111111111"
+        rahul_a = "22222222-2222-4222-8222-222222222222"
+        rahul_b = "33333333-3333-4333-8333-333333333333"
+        outsider = "99999999-9999-4999-8999-999999999999"
+        room_uid = "44444444-4444-4444-8444-444444444444"
+        meeting_uid = "55555555-5555-4555-8555-555555555555"
+
+        db = FakeSupabaseDB(
+            {
+                "video_rooms": [
+                    {"id": room_uid, "host_id": host_uid, "meeting_id": meeting_uid}
+                ],
+                "video_room_participants": [
+                    {
+                        "room_id": room_uid,
+                        "user_id": rahul_a,
+                        "display_name": "Rahul",
+                        "role": "participant",
+                        "admission_status": "active",
+                    },
+                    {
+                        "room_id": room_uid,
+                        "user_id": rahul_b,
+                        "display_name": "Rahul",
+                        "role": "participant",
+                        "admission_status": "active",
+                    },
+                ],
+            }
+        )
+        fake_http = MagicMock()
+        mock_user_db.return_value = db
+        mock_admin_factory.return_value = (None, fake_http)
+        mock_auth.return_value = (
+            "tok-host",
+            host_uid,
+            {"email": "host@example.com", "full_name": "Host Lead"},
+        )
+
+        resp = await self.client.get(
+            f"/api/workspace/assignees?room_id={room_uid}",
+            headers={"Authorization": "Bearer tok-host"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        assignees = resp.json()["assignees"]
+        rahuls = [a for a in assignees if a["display_name"] == "Rahul"]
+        self.assertEqual(len(rahuls), 2)
+        self.assertEqual({r["user_id"] for r in rahuls}, {rahul_a, rahul_b})
+        self.assertTrue(all(r["has_duplicate_name"] for r in rahuls))
+        self.assertNotEqual(rahuls[0]["short_id"], rahuls[1]["short_id"])
+        fake_http.close.assert_called_once()
+
+        # Outsider cannot enumerate room participants
+        mock_auth.return_value = (
+            "tok-outsider",
+            outsider,
+            {"email": "outsider@example.com", "full_name": "Outsider"},
+        )
+        forbidden = await self.client.get(
+            f"/api/workspace/assignees?room_id={room_uid}",
+            headers={"Authorization": "Bearer tok-outsider"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+    @patch("tasks_service.create_service_supabase_client", return_value=(None, None))
+    @patch("app.create_service_supabase_client")
+    @patch("app._get_user_supabase_client")
+    @patch("app._require_authenticated_user")
+    async def test_assign_task_and_assignee_status_update_flow(
+        self, mock_auth, mock_user_db, mock_admin_factory, _mock_task_admin
+    ):
+        host_uid = "11111111-1111-4111-8111-111111111111"
+        member_uid = "22222222-2222-4222-8222-222222222222"
+        outsider_uid = "99999999-9999-4999-8999-999999999999"
+        room_uid = "44444444-4444-4444-8444-444444444444"
+        meeting_uid = "55555555-5555-4555-8555-555555555555"
+
+        db = FakeSupabaseDB(
+            {
+                "video_rooms": [
+                    {"id": room_uid, "host_id": host_uid, "meeting_id": meeting_uid}
+                ],
+                "tasks": [],
+            }
+        )
+        mock_user_db.return_value = db
+        mock_admin_factory.return_value = (None, None)
+
+        # Host assigns task from meeting room
+        mock_auth.return_value = (
+            "tok-host",
+            host_uid,
+            {"email": "host@example.com", "full_name": "Host"},
+        )
+        created_resp = await self.client.post(
+            "/api/tasks/assign",
+            json={
+                "title": "Document API endpoints",
+                "description": "Include schema examples",
+                "priority": "high",
+                "due_date": "2026-12-28",
+                "room_id": room_uid,
+                "assigned_to": member_uid,
+                "assignee_name": "Member Two",
+            },
+            headers={"Authorization": "Bearer tok-host"},
+        )
+        self.assertEqual(created_resp.status_code, 201)
+        created_task = created_resp.json()["task"]
+        task_id = created_task["id"]
+        self.assertEqual(created_task["assigned_to"], member_uid)
+        self.assertEqual(created_task["source_meeting_id"], meeting_uid)
+
+        # Assigned member fetches accessible tasks and marks completed
+        mock_auth.return_value = (
+            "tok-member",
+            member_uid,
+            {"email": "member@example.com", "full_name": "Member Two"},
+        )
+        list_resp = await self.client.get(
+            "/api/tasks/accessible",
+            headers={"Authorization": "Bearer tok-member"},
+        )
+        self.assertEqual(list_resp.status_code, 200)
+        items = list_resp.json()["tasks"]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["is_assigned_to_me"])
+
+        status_resp = await self.client.patch(
+            f"/api/tasks/{task_id}/status",
+            json={"status": "completed"},
+            headers={"Authorization": "Bearer tok-member"},
+        )
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertEqual(status_resp.json()["task"]["status"], "completed")
+        self.assertTrue(
+            any(
+                n["user_id"] == host_uid and n["event_type"] == "task_completed"
+                for n in db.store["notifications"]
+            )
+        )
+
+        # Unrelated user cannot view or update the task
+        mock_auth.return_value = (
+            "tok-outsider",
+            outsider_uid,
+            {"email": "other@example.com", "full_name": "Other"},
+        )
+        denied = await self.client.patch(
+            f"/api/tasks/{task_id}/status",
+            json={"status": "todo"},
+            headers={"Authorization": "Bearer tok-outsider"},
+        )
+        self.assertEqual(denied.status_code, 404)
 
 
 if __name__ == "__main__":

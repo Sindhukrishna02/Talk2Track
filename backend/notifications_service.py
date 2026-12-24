@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from postgrest.exceptions import APIError as PostgrestAPIError
-from supabase import create_client
+
+from database import build_supabase_client_options
 
 logger = logging.getLogger("talk2track.notifications")
 
@@ -198,17 +199,23 @@ async def scan_user_due_reminders(
     approaching_count = 0
     meeting_count = 0
 
-    try:
-        tasks_res = (
-            db.table("tasks")
-            .select("id,title,due_date,status,priority")
-            .eq("owner_id", user_id)
-            .neq("status", "completed")
-            .execute()
-        )
-        tasks = tasks_res.data or []
-    except PostgrestAPIError:
-        tasks = []
+    tasks_by_id: dict[str, dict[str, Any]] = {}
+    for filter_col in ("owner_id", "assigned_to"):
+        try:
+            tasks_res = (
+                db.table("tasks")
+                .select("id,owner_id,assigned_to,assignee_name,title,due_date,status,priority")
+                .eq(filter_col, user_id)
+                .neq("status", "completed")
+                .execute()
+            )
+            for row in tasks_res.data or []:
+                tid = str(row.get("id") or "")
+                if tid and tid not in tasks_by_id:
+                    tasks_by_id[tid] = row
+        except PostgrestAPIError:
+            continue
+    tasks = list(tasks_by_id.values())
 
     for task in tasks:
         raw_due = (task.get("due_date") or "").strip()
@@ -219,22 +226,41 @@ async def scan_user_due_reminders(
         except ValueError:
             continue
 
+        assigned_uid = str(task.get("assigned_to") or "").strip()
+        owner_uid = str(task.get("owner_id") or "").strip()
+        is_delegated_to_other = bool(
+            assigned_uid and owner_uid == str(user_id) and assigned_uid != str(user_id)
+        )
+        assignee_label = str(task.get("assignee_name") or "").strip() or "assigned member"
+
         if due < today_local and prefs.get("overdue_alerts_enabled", True):
             days_late = (today_local - due).days
+            if is_delegated_to_other:
+                title = f"Overdue team task: {task['title']}"
+                message = (
+                    f'Task "{task["title"]}" assigned to {assignee_label} was due on '
+                    f"{due.isoformat()} ({days_late} day(s) overdue)."
+                )
+                dedupe = f"host-overdue:{task['id']}:{today_local.isoformat()}"
+            else:
+                title = f"Overdue task: {task['title']}"
+                message = f'Task "{task["title"]}" was due on {due.isoformat()} ({days_late} day(s) overdue).'
+                dedupe = f"overdue:{task['id']}:{today_local.isoformat()}"
+
             res = await dispatch_notification(
                 db=db,
                 user_id=user_id,
                 user_email=user_email,
                 event_type="task_overdue",
-                title=f"Overdue task: {task['title']}",
-                message=f'Task "{task["title"]}" was due on {due.isoformat()} ({days_late} day(s) overdue).',
+                title=title,
+                message=message,
                 task_id=task["id"],
-                dedupe_key=f"overdue:{task['id']}:{today_local.isoformat()}",
+                dedupe_key=dedupe,
             )
             if res:
                 created_count += 1
                 overdue_count += 1
-        elif today_local <= due <= horizon_date:
+        elif not is_delegated_to_other and today_local <= due <= horizon_date:
             res = await dispatch_notification(
                 db=db,
                 user_id=user_id,
@@ -291,32 +317,59 @@ async def scan_user_due_reminders(
 
 async def run_background_reminder_sweep() -> int:
     """Unattended background sweep using SUPABASE_SERVICE_ROLE_KEY when configured."""
-    supabase_url = _env("SUPABASE_URL")
-    service_key = _env("SUPABASE_SERVICE_ROLE_KEY")
-    if not supabase_url or not service_key:
+    from database import create_service_supabase_client
+
+    admin_db, admin_http = create_service_supabase_client()
+    if admin_db is None:
         return 0
 
     try:
-        admin_db = create_client(supabase_url, service_key)
-        users_res = admin_db.table("tasks").select("owner_id").neq("status", "completed").execute()
-        owner_ids = sorted(
-            {str(r["owner_id"]) for r in (users_res.data or []) if r.get("owner_id")}
-        )
-    except Exception:
-        logger.warning("Background reminder sweep skipped (tables or service client unavailable)")
-        return 0
-
-    total = 0
-    for uid in owner_ids:
-        email = None
         try:
-            u = admin_db.auth.admin.get_user_by_id(uid)
-            email = getattr(getattr(u, "user", None), "email", None)
+            users_res = (
+                admin_db.table("tasks")
+                .select("owner_id,assigned_to")
+                .neq("status", "completed")
+                .execute()
+            )
+            user_ids: set[str] = set()
+            for r in users_res.data or []:
+                if r.get("owner_id"):
+                    user_ids.add(str(r["owner_id"]))
+                if r.get("assigned_to"):
+                    user_ids.add(str(r["assigned_to"]))
+
+            try:
+                meetings_res = (
+                    admin_db.table("meetings")
+                    .select("owner_id")
+                    .eq("status", "scheduled")
+                    .execute()
+                )
+                for m in meetings_res.data or []:
+                    if m.get("owner_id"):
+                        user_ids.add(str(m["owner_id"]))
+            except Exception:
+                pass
+
+            sorted_user_ids = sorted(user_ids)
         except Exception:
+            logger.warning("Background reminder sweep skipped (tables or service client unavailable)")
+            return 0
+
+        total = 0
+        for uid in sorted_user_ids:
             email = None
-        stats = await scan_user_due_reminders(db=admin_db, user_id=uid, user_email=email)
-        total += stats["created"]
-    return total
+            try:
+                u = admin_db.auth.admin.get_user_by_id(uid)
+                email = getattr(getattr(u, "user", None), "email", None)
+            except Exception:
+                email = None
+            stats = await scan_user_due_reminders(db=admin_db, user_id=uid, user_email=email)
+            total += stats["created"]
+        return total
+    finally:
+        if admin_http is not None:
+            admin_http.close()
 
 
 async def reminder_scheduler_loop(stop_event: asyncio.Event) -> None:

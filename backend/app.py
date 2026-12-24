@@ -18,7 +18,11 @@ from collaboration_service import (
     set_participant_permissions,
     update_room_controls,
 )
-from database import build_supabase_http_client, supabase
+from database import (
+    build_supabase_http_client,
+    create_service_supabase_client,
+    supabase,
+)
 from project_assistant import (
     AssistantTurn,
     ProjectAccessError,
@@ -99,8 +103,13 @@ from notifications_service import (
 )
 from tasks_service import (
     add_task_comment,
+    assign_workspace_task,
     handle_task_event_notifications,
+    list_accessible_tasks,
     list_task_comments_and_activity,
+    list_workspace_assignees,
+    resolve_accessible_task,
+    update_accessible_task_status,
 )
 
 logger = logging.getLogger("talk2track.api")
@@ -1710,6 +1719,23 @@ class TaskEventNotifyRequest(BaseModel):
     previous_task: dict[str, Any] | None = None
 
 
+class WorkspaceTaskCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    priority: str = Field(default="medium", max_length=20)
+    status: str = Field(default="todo", max_length=32)
+    due_date: str | None = Field(default=None, max_length=40)
+    project_id: str | None = Field(default=None, max_length=100)
+    source_meeting_id: str | None = Field(default=None, max_length=100)
+    room_id: str | None = Field(default=None, max_length=100)
+    assigned_to: str | None = Field(default=None, max_length=100)
+    assignee_name: str | None = Field(default=None, max_length=160)
+
+
+class TaskStatusUpdateRequest(BaseModel):
+    status: str = Field(min_length=1, max_length=32)
+
+
 class NotificationPreferencesUpdate(BaseModel):
     in_app_enabled: bool = True
     email_enabled: bool = True
@@ -2113,6 +2139,110 @@ async def livekit_webhook_endpoint(request: Request):
     return {"received": True, "event": getattr(event, "event", "unknown")}
 
 
+@app.get("/api/workspace/assignees")
+async def workspace_assignees_endpoint(
+    room_id: str | None = None,
+    meeting_id: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    token, user_id, user_meta = _require_authenticated_user(authorization)
+    db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
+    try:
+        assignees = list_workspace_assignees(
+            db=db,
+            admin_db=admin_db,
+            user_id=user_id,
+            user_meta=user_meta,
+            room_id=room_id,
+            meeting_id=meeting_id,
+        )
+        return {"assignees": assignees}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
+
+
+@app.get("/api/tasks/accessible")
+async def list_accessible_tasks_endpoint(authorization: str | None = Header(default=None)):
+    token, user_id, _ = _require_authenticated_user(authorization)
+    db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
+    try:
+        items = list_accessible_tasks(db=db, admin_db=admin_db, user_id=user_id)
+        return {"tasks": items}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
+
+
+@app.post("/api/tasks/assign", status_code=201)
+async def assign_workspace_task_endpoint(
+    payload: WorkspaceTaskCreateRequest,
+    authorization: str | None = Header(default=None),
+):
+    token, user_id, user_meta = _require_authenticated_user(authorization)
+    db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
+    actor_name = (
+        user_meta.get("full_name")
+        or (user_meta.get("email") or "").split("@")[0]
+        or "User"
+    )
+    try:
+        created = await assign_workspace_task(
+            db=db,
+            admin_db=admin_db,
+            user_id=user_id,
+            user_email=user_meta.get("email"),
+            actor_name=actor_name,
+            title=payload.title,
+            description=payload.description,
+            priority=payload.priority,
+            status=payload.status,
+            due_date=payload.due_date,
+            project_id=payload.project_id,
+            source_meeting_id=payload.source_meeting_id,
+            room_id=payload.room_id,
+            assigned_to=payload.assigned_to,
+            assignee_name=payload.assignee_name,
+        )
+        return {"success": True, "task": created}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
+
+
+@app.patch("/api/tasks/{task_id}/status")
+async def update_task_status_endpoint(
+    task_id: str,
+    payload: TaskStatusUpdateRequest,
+    authorization: str | None = Header(default=None),
+):
+    token, user_id, user_meta = _require_authenticated_user(authorization)
+    db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
+    actor_name = (
+        user_meta.get("full_name")
+        or (user_meta.get("email") or "").split("@")[0]
+        or "User"
+    )
+    try:
+        updated = await update_accessible_task_status(
+            db=db,
+            admin_db=admin_db,
+            task_id=task_id,
+            user_id=user_id,
+            user_email=user_meta.get("email"),
+            actor_name=actor_name,
+            status=payload.status,
+        )
+        return {"success": True, "task": updated}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
+
+
 @app.get("/api/tasks/{task_id}/details")
 async def task_details_endpoint(
     task_id: str,
@@ -2120,23 +2250,19 @@ async def task_details_endpoint(
 ):
     token, user_id, _ = _require_authenticated_user(authorization)
     db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
     try:
-        t_res = (
-            db.table("tasks")
-            .select("*")
-            .eq("id", task_id)
-            .eq("owner_id", user_id)
-            .limit(1)
-            .execute()
+        task_row = resolve_accessible_task(
+            db=db,
+            admin_db=admin_db,
+            task_id=task_id,
+            user_id=user_id,
         )
-    except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
-
-    if not t_res.data:
-        raise HTTPException(status_code=404, detail="Task not found.")
-
-    details = list_task_comments_and_activity(db=db, task_id=task_id)
-    return {"task": t_res.data[0], **details}
+        details = list_task_comments_and_activity(db=admin_db or db, task_id=task_row["id"])
+        return {"task": task_row, **details}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
 
 
 @app.post("/api/tasks/{task_id}/comments")
@@ -2147,19 +2273,30 @@ async def add_task_comment_endpoint(
 ):
     token, user_id, user_meta = _require_authenticated_user(authorization)
     db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
     actor_name = (
         user_meta.get("full_name")
         or (user_meta.get("email") or "").split("@")[0]
         or "User"
     )
-    comment = add_task_comment(
-        db=db,
-        task_id=task_id,
-        user_id=user_id,
-        author_name=actor_name,
-        content=payload.content,
-    )
-    return {"success": True, "comment": comment}
+    try:
+        task_row = resolve_accessible_task(
+            db=db,
+            admin_db=admin_db,
+            task_id=task_id,
+            user_id=user_id,
+        )
+        comment = add_task_comment(
+            db=admin_db or db,
+            task_id=task_row["id"],
+            user_id=user_id,
+            author_name=actor_name,
+            content=payload.content,
+        )
+        return {"success": True, "comment": comment}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
 
 
 @app.post("/api/tasks/{task_id}/notify-event")
@@ -2170,35 +2307,31 @@ async def task_notify_event_endpoint(
 ):
     token, user_id, user_meta = _require_authenticated_user(authorization)
     db = _get_user_supabase_client(token)
+    admin_db, admin_http = create_service_supabase_client()
     try:
-        t_res = (
-            db.table("tasks")
-            .select("*")
-            .eq("id", task_id)
-            .eq("owner_id", user_id)
-            .limit(1)
-            .execute()
+        task_row = resolve_accessible_task(
+            db=db,
+            admin_db=admin_db,
+            task_id=task_id,
+            user_id=user_id,
         )
-    except PostgrestAPIError as exc:
-        raise classify_postgrest_error(exc, "tasks") from exc
-
-    if not t_res.data:
-        raise HTTPException(status_code=404, detail="Task not found.")
-
-    actor_name = (
-        user_meta.get("full_name")
-        or (user_meta.get("email") or "").split("@")[0]
-        or "User"
-    )
-    await handle_task_event_notifications(
-        db=db,
-        user_id=user_id,
-        user_email=user_meta.get("email"),
-        actor_name=actor_name,
-        task=t_res.data[0],
-        previous_task=payload.previous_task,
-    )
-    return {"success": True}
+        actor_name = (
+            user_meta.get("full_name")
+            or (user_meta.get("email") or "").split("@")[0]
+            or "User"
+        )
+        await handle_task_event_notifications(
+            db=db,
+            user_id=user_id,
+            user_email=user_meta.get("email"),
+            actor_name=actor_name,
+            task=task_row,
+            previous_task=payload.previous_task,
+        )
+        return {"success": True}
+    finally:
+        if admin_http is not None:
+            admin_http.close()
 
 
 @app.get("/api/notifications/status")

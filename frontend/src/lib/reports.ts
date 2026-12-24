@@ -27,10 +27,25 @@ export interface TaskRow {
   title: string;
   description: string;
   assigned_to: string | null;
+  assignee_name?: string | null;
   priority: TaskPriority | string;
   status: TaskStatus | string;
   due_date: string | null;
   created_at: string;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function resolveTaskAssigneeLabel(
+  task: Pick<TaskRow, "assignee_name" | "assigned_to">
+): string {
+  const named = task.assignee_name?.trim();
+  if (named) return named;
+  const raw = task.assigned_to?.trim();
+  if (!raw) return "Unassigned";
+  if (UUID_PATTERN.test(raw)) return `Member (${raw.slice(0, 8)})`;
+  return raw;
 }
 
 export interface MeetingRow {
@@ -627,7 +642,7 @@ export function computeWorkspaceAnalytics(input: {
             projectId: t.project_id,
             projectName:
               (pid && projectMap.get(pid)?.name) || "No Project Assigned",
-            assignedTo: t.assigned_to?.trim() || "Unassigned",
+            assignedTo: resolveTaskAssigneeLabel(t),
             priority,
             status,
             dueDate: t.due_date || "",
@@ -833,12 +848,12 @@ export function computeWorkspaceAnalytics(input: {
   // Assignee / Team Productivity Breakdown
   const assigneeMap = new Map<string, AssigneeProductivityItem>();
   for (const t of filteredTasks) {
-    const rawAssignee = t.assigned_to?.trim() || "";
-    const key = rawAssignee || "Unassigned";
+    const hasAssignee = Boolean(t.assignee_name?.trim() || t.assigned_to?.trim());
+    const key = resolveTaskAssigneeLabel(t);
     if (!assigneeMap.has(key)) {
       assigneeMap.set(key, {
         assignee: key,
-        isUnassigned: !rawAssignee,
+        isUnassigned: !hasAssignee,
         totalTasks: 0,
         completedTasks: 0,
         inProgressTasks: 0,

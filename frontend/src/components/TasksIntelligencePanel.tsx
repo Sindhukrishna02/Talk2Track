@@ -24,12 +24,19 @@ import {
   X,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { getValidAccessToken } from "@/lib/supabase/session";
 import {
   addTaskComment,
+  assignWorkspaceTask,
+  formatAssigneeOptionLabel,
   getTaskDetails,
+  listAccessibleTasks,
+  listWorkspaceAssignees,
   notifyTaskEvent,
   TaskActivityRow,
   TaskCommentRow,
+  updateAccessibleTaskStatus,
+  WorkspaceAssignee,
 } from "@/lib/api";
 
 type TaskRow = {
@@ -46,6 +53,8 @@ type TaskRow = {
   assigned_to?: string | null;
   completed_at?: string | null;
   created_at: string;
+  is_assigned_to_me?: boolean;
+  owner_name?: string | null;
 };
 
 type ProjectMeta = { id: string; name: string };
@@ -59,6 +68,7 @@ type TaskFormValues = {
   due_date: string;
   project_id: string;
   source_meeting_id: string;
+  assigned_to: string;
   assignee_name: string;
 };
 
@@ -70,6 +80,7 @@ const EMPTY_FORM: TaskFormValues = {
   due_date: "",
   project_id: "",
   source_meeting_id: "",
+  assigned_to: "",
   assignee_name: "",
 };
 
@@ -100,6 +111,8 @@ export default function TasksIntelligencePanel() {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [projects, setProjects] = useState<ProjectMeta[]>([]);
   const [meetings, setMeetings] = useState<MeetingMeta[]>([]);
+  const [assignees, setAssignees] = useState<WorkspaceAssignee[]>([]);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -124,23 +137,47 @@ export default function TasksIntelligencePanel() {
   const [postingComment, setPostingComment] = useState(false);
 
   const fetchAll = useCallback(async () => {
-    const { data: userData } = await supabase.auth.getUser();
+    const [{ data: userData }, token] = await Promise.all([
+      supabase.auth.getUser(),
+      getValidAccessToken(supabase),
+    ]);
     if (!userData.user) {
       router.replace("/login?next=/tasks");
       return null;
     }
 
-    const [tasksRes, projectsRes, meetingsRes] = await Promise.all([
-      supabase.from("tasks").select("*").order("created_at", { ascending: false }),
-      supabase.from("projects").select("id, name").order("name"),
-      supabase.from("meetings").select("id, title").order("scheduled_at", { ascending: false }),
-    ]);
+    const [tasksRes, projectsRes, meetingsRes, accessibleRes, assigneesRes] =
+      await Promise.all([
+        supabase.from("tasks").select("*").order("created_at", { ascending: false }),
+        supabase.from("projects").select("id, name").order("name"),
+        supabase.from("meetings").select("id, title").order("scheduled_at", { ascending: false }),
+        token
+          ? listAccessibleTasks({ accessToken: token }).catch(() => ({ tasks: [] }))
+          : Promise.resolve({ tasks: [] }),
+        token
+          ? listWorkspaceAssignees({ accessToken: token }).catch(() => ({ assignees: [] }))
+          : Promise.resolve({ assignees: [] }),
+      ]);
+
+    const mergedById = new Map<string, TaskRow>();
+    for (const row of (tasksRes.data || []) as TaskRow[]) {
+      mergedById.set(row.id, row);
+    }
+    for (const row of accessibleRes.tasks || []) {
+      const existing = mergedById.get(row.id);
+      mergedById.set(row.id, { ...(existing || {}), ...(row as TaskRow) });
+    }
+    const mergedTasks = Array.from(mergedById.values()).sort((a, b) =>
+      String(b.created_at || "").localeCompare(String(a.created_at || ""))
+    );
 
     return {
-      tasks: (tasksRes.data || []) as TaskRow[],
+      userId: userData.user.id,
+      tasks: mergedTasks,
       tasksError: tasksRes.error?.message || null,
       projects: (projectsRes.data || []) as ProjectMeta[],
       meetings: (meetingsRes.data || []) as MeetingMeta[],
+      assignees: assigneesRes.assignees || [],
     };
   }, [supabase, router]);
 
@@ -148,9 +185,11 @@ export default function TasksIntelligencePanel() {
     setError(null);
     const res = await fetchAll();
     if (res) {
+      setCurrentUserId(res.userId);
       setTasks(res.tasks);
       setProjects(res.projects);
       setMeetings(res.meetings);
+      setAssignees(res.assignees);
       if (res.tasksError) setError(res.tasksError);
     }
     setLoading(false);
@@ -161,9 +200,11 @@ export default function TasksIntelligencePanel() {
     fetchAll()
       .then((res) => {
         if (!active || !res) return;
+        setCurrentUserId(res.userId);
         setTasks(res.tasks);
         setProjects(res.projects);
         setMeetings(res.meetings);
+        setAssignees(res.assignees);
         if (res.tasksError) setError(res.tasksError);
       })
       .finally(() => {
@@ -252,12 +293,10 @@ export default function TasksIntelligencePanel() {
     setComments([]);
     setActivity([]);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) return;
+      const token = await getValidAccessToken(supabase);
+      if (!token) return;
       const res = await getTaskDetails({
-        accessToken: session.access_token,
+        accessToken: token,
         taskId: task.id,
       });
       setComments(res.comments || []);
@@ -287,6 +326,7 @@ export default function TasksIntelligencePanel() {
       due_date: task.due_date ? task.due_date.slice(0, 10) : "",
       project_id: task.project_id || "",
       source_meeting_id: task.source_meeting_id || "",
+      assigned_to: task.assigned_to || "",
       assignee_name: task.assignee_name || "",
     });
     setError(null);
@@ -305,9 +345,9 @@ export default function TasksIntelligencePanel() {
     setNotice(null);
 
     try {
-      const [{ data: userRes }, { data: sessionRes }] = await Promise.all([
+      const [{ data: userRes }, freshToken] = await Promise.all([
         supabase.auth.getUser(),
-        supabase.auth.getSession(),
+        getValidAccessToken(supabase),
       ]);
       const user = userRes.user;
       if (!user) {
@@ -319,6 +359,13 @@ export default function TasksIntelligencePanel() {
         form.status === "completed"
           ? editTask?.completed_at || new Date().toISOString()
           : null;
+
+      const selectedMember = form.assigned_to
+        ? assignees.find((a) => a.user_id === form.assigned_to)
+        : undefined;
+      const resolvedAssigneeName =
+        form.assignee_name.trim() || selectedMember?.display_name || null;
+      const resolvedAssignedTo = form.assigned_to.trim() || null;
 
       const basePayload: Record<string, unknown> = {
         owner_id: user.id,
@@ -333,7 +380,8 @@ export default function TasksIntelligencePanel() {
       const extendedPayload: Record<string, unknown> = {
         ...basePayload,
         source_meeting_id: form.source_meeting_id || null,
-        assignee_name: form.assignee_name.trim() || null,
+        assigned_to: resolvedAssignedTo,
+        assignee_name: resolvedAssigneeName,
         completed_at: completedAt,
       };
 
@@ -358,6 +406,27 @@ export default function TasksIntelligencePanel() {
         }
         if (res.error) throw new Error(res.error.message);
         savedRow = res.data as TaskRow;
+        if (savedRow && freshToken) {
+          await notifyTaskEvent({
+            accessToken: freshToken,
+            taskId: savedRow.id,
+            previousTask: editTask as unknown as Record<string, unknown>,
+          }).catch(() => undefined);
+        }
+      } else if (freshToken) {
+        const apiRes = await assignWorkspaceTask({
+          accessToken: freshToken,
+          title: form.title.trim(),
+          description: form.description.trim(),
+          priority: form.priority || "medium",
+          status: form.status || "todo",
+          due_date: form.due_date || null,
+          project_id: form.project_id || null,
+          source_meeting_id: form.source_meeting_id || null,
+          assigned_to: resolvedAssignedTo,
+          assignee_name: resolvedAssigneeName,
+        });
+        savedRow = apiRes.task as TaskRow;
       } else {
         let res = await supabase
           .from("tasks")
@@ -376,14 +445,6 @@ export default function TasksIntelligencePanel() {
         savedRow = res.data as TaskRow;
       }
 
-      if (savedRow && sessionRes.session?.access_token) {
-        await notifyTaskEvent({
-          accessToken: sessionRes.session.access_token,
-          taskId: savedRow.id,
-          previousTask: editTask ? (editTask as unknown as Record<string, unknown>) : null,
-        }).catch(() => undefined);
-      }
-
       setFormOpen(false);
       setEditTask(null);
       setNotice(editTask ? "Task updated." : "Task created.");
@@ -398,42 +459,42 @@ export default function TasksIntelligencePanel() {
   async function handleQuickStatus(task: TaskRow, nextStatus: string) {
     setError(null);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+      const freshToken = await getValidAccessToken(supabase);
+      let updated: TaskRow;
 
-      const completedAt =
-        nextStatus === "completed" ? new Date().toISOString() : null;
+      if (freshToken) {
+        const apiRes = await updateAccessibleTaskStatus({
+          accessToken: freshToken,
+          taskId: task.id,
+          status: nextStatus,
+        });
+        updated = { ...task, ...(apiRes.task as TaskRow) };
+      } else {
+        const completedAt =
+          nextStatus === "completed" ? new Date().toISOString() : null;
 
-      let res = await supabase
-        .from("tasks")
-        .update({ status: nextStatus, completed_at: completedAt })
-        .eq("id", task.id)
-        .select("*")
-        .single();
-
-      if (res.error && isMissingColumnError(res.error.message)) {
-        res = await supabase
+        let res = await supabase
           .from("tasks")
-          .update({ status: nextStatus })
+          .update({ status: nextStatus, completed_at: completedAt })
           .eq("id", task.id)
           .select("*")
           .single();
-      }
-      if (res.error) throw new Error(res.error.message);
 
-      const updated = res.data as TaskRow;
+        if (res.error && isMissingColumnError(res.error.message)) {
+          res = await supabase
+            .from("tasks")
+            .update({ status: nextStatus })
+            .eq("id", task.id)
+            .select("*")
+            .single();
+        }
+        if (res.error) throw new Error(res.error.message);
+        updated = res.data as TaskRow;
+      }
+
       setTasks((prev) => prev.map((t) => (t.id === task.id ? updated : t)));
       if (selectedTask?.id === task.id) {
         setSelectedTask(updated);
-      }
-
-      if (session?.access_token) {
-        await notifyTaskEvent({
-          accessToken: session.access_token,
-          taskId: task.id,
-          previousTask: task as unknown as Record<string, unknown>,
-        }).catch(() => undefined);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to update task status.");
@@ -459,12 +520,10 @@ export default function TasksIntelligencePanel() {
     setPostingComment(true);
     setError(null);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) throw new Error("Sign in required.");
+      const token = await getValidAccessToken(supabase);
+      if (!token) throw new Error("Sign in required.");
       const res = await addTaskComment({
-        accessToken: session.access_token,
+        accessToken: token,
         taskId: selectedTask.id,
         content: commentText.trim(),
       });
@@ -472,7 +531,7 @@ export default function TasksIntelligencePanel() {
       setCommentText("");
       // Refresh activity log
       const refreshed = await getTaskDetails({
-        accessToken: session.access_token,
+        accessToken: token,
         taskId: selectedTask.id,
       });
       setActivity(refreshed.activity || []);
@@ -676,6 +735,13 @@ export default function TasksIntelligencePanel() {
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
                         {task.priority || "medium"}
                       </span>
+                      {(task.is_assigned_to_me ||
+                        (currentUserId && task.owner_id !== currentUserId)) && (
+                        <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                          Assigned to you
+                          {task.owner_name ? ` by ${task.owner_name}` : ""}
+                        </span>
+                      )}
                       {overdue && (
                         <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
                           <AlertTriangle className="h-3 w-3" />
@@ -744,21 +810,25 @@ export default function TasksIntelligencePanel() {
                       Activity
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(task)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
+                    {(!currentUserId || task.owner_id === currentUserId) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(task)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
 
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(task)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs text-rose-600 hover:bg-rose-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(task)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </article>
               );
@@ -809,13 +879,35 @@ export default function TasksIntelligencePanel() {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-medium text-slate-600">Assigned Member</label>
+                <label className="block text-xs font-medium text-slate-600">
+                  Assign To Account
+                </label>
+                <select
+                  value={form.assigned_to}
+                  onChange={(e) => {
+                    const nextUid = e.target.value;
+                    const chosen = assignees.find((a) => a.user_id === nextUid);
+                    setForm((f) => ({
+                      ...f,
+                      assigned_to: nextUid,
+                      assignee_name: chosen ? chosen.display_name : f.assignee_name,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Unassigned / Custom name</option>
+                  {assignees.map((a) => (
+                    <option key={a.user_id} value={a.user_id}>
+                      {formatAssigneeOptionLabel(a)}
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="text"
                   value={form.assignee_name}
                   onChange={(e) => setForm((f) => ({ ...f, assignee_name: e.target.value }))}
-                  placeholder="e.g. Priya Nair"
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                  placeholder="Display name (e.g. Priya Nair)"
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-700"
                 />
               </div>
               <div>

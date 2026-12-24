@@ -30,11 +30,15 @@ import {
   AiStatusResponse,
   analyzeTranscript,
   DecisionExtraction,
+  formatAssigneeOptionLabel,
   getAiStatus,
+  listWorkspaceAssignees,
   notifyTaskEvent,
   RiskExtraction,
+  WorkspaceAssignee,
 } from "@/lib/api";
 import { createClient } from "@/lib/supabase/client";
+import { getValidAccessToken } from "@/lib/supabase/session";
 import { getInsightSourceInfo } from "@/lib/voice";
 
 type MeetingRecord = {
@@ -96,6 +100,7 @@ type DraftActionItem = {
   title: string;
   description: string;
   suggested_owner: string;
+  assigned_to: string;
   priority: "low" | "medium" | "high" | "urgent";
   due_date: string;
   project_id: string;
@@ -224,6 +229,7 @@ export default function AiMeetingIntelligence() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [existingTasks, setExistingTasks] = useState<ExistingTaskRecord[]>([]);
+  const [assignees, setAssignees] = useState<WorkspaceAssignee[]>([]);
   const [insights, setInsights] = useState<InsightRecord[]>([]);
   const [actionItems, setActionItems] = useState<ActionItemRecord[]>([]);
   const [drafts, setDrafts] = useState<Record<string, DraftActionItem>>({});
@@ -269,13 +275,16 @@ export default function AiMeetingIntelligence() {
       setSchemaWarning("");
     }
 
-    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    const [{ data: userData, error: userErr }, freshToken] = await Promise.all([
+      supabase.auth.getUser(),
+      getValidAccessToken(supabase),
+    ]);
     if (userErr || !userData.user) {
       window.location.replace("/login");
       return;
     }
 
-    const [meetingsRes, projectsRes, tasksRes, insightsRes, actionItemsRes] =
+    const [meetingsRes, projectsRes, tasksRes, insightsRes, actionItemsRes, assigneesRes] =
       await Promise.all([
         supabase
           .from("meetings")
@@ -291,12 +300,18 @@ export default function AiMeetingIntelligence() {
           .from("meeting_action_items")
           .select("*")
           .order("created_at", { ascending: true }),
+        freshToken
+          ? listWorkspaceAssignees({ accessToken: freshToken }).catch(() => ({
+              assignees: [],
+            }))
+          : Promise.resolve({ assignees: [] }),
       ]);
 
     const loadedMeetings = (meetingsRes.data || []) as MeetingRecord[];
     setMeetings(loadedMeetings);
     setProjects((projectsRes.data || []) as ProjectRecord[]);
     setExistingTasks((tasksRes.data || []) as ExistingTaskRecord[]);
+    setAssignees(assigneesRes.assignees || []);
 
     if (meetingsRes.error) {
       setError(meetingsRes.error.message);
@@ -333,6 +348,7 @@ export default function AiMeetingIntelligence() {
           title: item.title,
           description: item.description || "",
           suggested_owner: item.suggested_owner || "",
+          assigned_to: "",
           priority: item.priority || "medium",
           due_date: item.due_date || "",
           project_id: item.project_id || "",
@@ -658,8 +674,14 @@ export default function AiMeetingIntelligence() {
 
     const projectId = (draft?.project_id ?? item.project_id ?? "").trim() || null;
     const fp = normalizeFingerprint(title) || title.toLowerCase();
+    const assignedTo = (draft?.assigned_to ?? "").trim() || null;
+    const selectedMember = assignedTo
+      ? assignees.find((a) => a.user_id === assignedTo)
+      : undefined;
     const suggestedOwner =
-      (draft?.suggested_owner ?? item.suggested_owner ?? "").trim() || null;
+      (draft?.suggested_owner ?? item.suggested_owner ?? "").trim() ||
+      selectedMember?.display_name ||
+      null;
     const dueDate = normalizeIsoDate(draft?.due_date ?? item.due_date);
     const priority = draft?.priority ?? item.priority ?? "medium";
 
@@ -741,6 +763,7 @@ export default function AiMeetingIntelligence() {
         .insert({
           ...baseTaskInsert,
           source_meeting_id: item.meeting_id,
+          assigned_to: assignedTo,
           assignee_name: suggestedOwner,
         })
         .select("id,project_id,title,status")
@@ -759,10 +782,10 @@ export default function AiMeetingIntelligence() {
 
       if (insertErr) throw insertErr;
 
-      const { data: sessionRes } = await supabase.auth.getSession();
-      if (sessionRes.session?.access_token) {
+      const freshToken = await getValidAccessToken(supabase);
+      if (freshToken) {
         await notifyTaskEvent({
-          accessToken: sessionRes.session.access_token,
+          accessToken: freshToken,
           taskId: createdTask.id,
         }).catch(() => undefined);
       }
@@ -1430,6 +1453,7 @@ export default function AiMeetingIntelligence() {
                           title: item.title,
                           description: item.description || "",
                           suggested_owner: item.suggested_owner || "",
+                          assigned_to: "",
                           priority: item.priority || "medium",
                           due_date: item.due_date || "",
                           project_id: item.project_id || "",
@@ -1509,20 +1533,46 @@ export default function AiMeetingIntelligence() {
                                     />
                                   </label>
 
-                                  <label className="block text-xs text-gray-300">
-                                    Suggested owner
+                                  <div className="block text-xs text-gray-300">
+                                    <span>Assign account / Suggested owner</span>
+                                    <select
+                                      aria-label="Assign participant account"
+                                      value={draft.assigned_to}
+                                      onChange={(e) => {
+                                        const nextUid = e.target.value;
+                                        const chosen = assignees.find(
+                                          (a) => a.user_id === nextUid
+                                        );
+                                        updateDraft(item.id, {
+                                          assigned_to: nextUid,
+                                          suggested_owner: chosen
+                                            ? chosen.display_name
+                                            : draft.suggested_owner,
+                                        });
+                                      }}
+                                      className="mt-1 w-full rounded-lg border border-white/10 bg-[#151c30] px-3 py-2 text-sm text-white outline-none focus:border-blue-400"
+                                    >
+                                      <option value="">
+                                        Unassigned / Custom name
+                                      </option>
+                                      {assignees.map((a) => (
+                                        <option key={a.user_id} value={a.user_id}>
+                                          {formatAssigneeOptionLabel(a)}
+                                        </option>
+                                      ))}
+                                    </select>
                                     <input
                                       type="text"
-                                      placeholder="Unassigned"
+                                      placeholder="Display owner name (optional)"
                                       value={draft.suggested_owner}
                                       onChange={(e) =>
                                         updateDraft(item.id, {
                                           suggested_owner: e.target.value,
                                         })
                                       }
-                                      className="mt-1 w-full rounded-lg border border-white/10 bg-[#151c30] px-3 py-2 text-sm text-white outline-none focus:border-blue-400"
+                                      className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#151c30] px-3 py-1.5 text-xs text-white outline-none focus:border-blue-400"
                                     />
-                                  </label>
+                                  </div>
 
                                   <label className="block text-xs text-gray-300">
                                     Project

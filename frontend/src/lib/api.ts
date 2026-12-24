@@ -460,7 +460,7 @@ async function videoApiRequest<T>(
   path: string,
   accessToken: string,
   options?: {
-    method?: "GET" | "POST" | "PUT";
+    method?: "GET" | "POST" | "PUT" | "PATCH";
     body?: unknown;
     fallbackError?: string;
     timeoutMs?: number;
@@ -1194,5 +1194,119 @@ export function closeAllBreakoutRooms(params: {
     `/api/video-rooms/${encodeURIComponent(params.roomId)}/breakout-rooms/close-all`,
     params.accessToken,
     { method: "POST", fallbackError: "Unable to close breakout rooms." }
+  );
+}
+
+export interface WorkspaceAssignee {
+  user_id: string;
+  display_name: string;
+  email_hint?: string | null;
+  short_id?: string;
+  has_duplicate_name?: boolean;
+  role: string;
+  is_self: boolean;
+  room_id?: string | null;
+  meeting_id?: string | null;
+}
+
+export interface AccessibleTaskRow {
+  id: string;
+  owner_id: string;
+  project_id?: string | null;
+  source_meeting_id?: string | null;
+  title: string;
+  description: string;
+  priority: string;
+  status: string;
+  due_date: string | null;
+  assigned_to?: string | null;
+  assignee_name?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  is_assigned_to_me?: boolean;
+  owner_name?: string | null;
+}
+
+export function formatAssigneeOptionLabel(assignee: WorkspaceAssignee): string {
+  const tags: string[] = [];
+  if (assignee.is_self) tags.push("You");
+  else if (assignee.role === "host") tags.push("Host");
+  if (assignee.email_hint) tags.push(assignee.email_hint);
+  else if (assignee.has_duplicate_name && assignee.short_id) {
+    tags.push(`#${assignee.short_id}`);
+  }
+  return tags.length > 0
+    ? `${assignee.display_name} (${tags.join(" · ")})`
+    : assignee.display_name;
+}
+
+export function listWorkspaceAssignees(params: {
+  accessToken: string;
+  roomId?: string | null;
+  meetingId?: string | null;
+}): Promise<{ assignees: WorkspaceAssignee[] }> {
+  const search = new URLSearchParams();
+  if (params.roomId) search.set("room_id", params.roomId);
+  if (params.meetingId) search.set("meeting_id", params.meetingId);
+  const qs = search.toString();
+  return videoApiRequest(
+    `/api/workspace/assignees${qs ? `?${qs}` : ""}`,
+    params.accessToken,
+    { fallbackError: "Unable to load workspace participants." }
+  );
+}
+
+export function listAccessibleTasks(params: {
+  accessToken: string;
+}): Promise<{ tasks: AccessibleTaskRow[] }> {
+  return videoApiRequest("/api/tasks/accessible", params.accessToken, {
+    fallbackError: "Unable to load workspace tasks.",
+  });
+}
+
+export function assignWorkspaceTask(params: {
+  accessToken: string;
+  title: string;
+  description?: string;
+  priority?: string;
+  status?: string;
+  due_date?: string | null;
+  project_id?: string | null;
+  source_meeting_id?: string | null;
+  room_id?: string | null;
+  assigned_to?: string | null;
+  assignee_name?: string | null;
+}): Promise<{ success: boolean; task: AccessibleTaskRow }> {
+  return videoApiRequest("/api/tasks/assign", params.accessToken, {
+    method: "POST",
+    body: {
+      title: params.title,
+      description: params.description ?? "",
+      priority: params.priority ?? "medium",
+      status: params.status ?? "todo",
+      due_date: params.due_date || null,
+      project_id: params.project_id || null,
+      source_meeting_id: params.source_meeting_id || null,
+      room_id: params.room_id || null,
+      assigned_to: params.assigned_to || null,
+      assignee_name: params.assignee_name || null,
+    },
+    fallbackError: "Unable to create and assign task.",
+  });
+}
+
+export function updateAccessibleTaskStatus(params: {
+  accessToken: string;
+  taskId: string;
+  status: string;
+}): Promise<{ success: boolean; task: AccessibleTaskRow }> {
+  return videoApiRequest(
+    `/api/tasks/${encodeURIComponent(params.taskId)}/status`,
+    params.accessToken,
+    {
+      method: "PATCH",
+      body: { status: params.status },
+      fallbackError: "Unable to update task status.",
+    }
   );
 }

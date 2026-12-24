@@ -269,3 +269,33 @@ test("empty workspace handles zero records without misleading percentages", () =
   assert.equal(bundle.unlinkedProjectSummary, null);
   assert.equal(bundle.reconciliation.isReconciled, true);
 });
+
+test("uses human assignee_name instead of raw user UUID in productivity and overdue lists", () => {
+  const bundle = computeWorkspaceAnalytics({
+    projects: [makeProject({ id: "p1", name: "Mini Project" })],
+    tasks: [
+      makeTask({
+        id: "t1",
+        project_id: "p1",
+        title: "Prepare demo",
+        assigned_to: "22222222-2222-4222-8222-222222222222",
+        assignee_name: "Priya Nair",
+        priority: "high",
+        status: "todo",
+        due_date: "2026-12-10",
+      }),
+    ],
+    meetings: [],
+    insights: [],
+    actionItems: [],
+    transcripts: [],
+    selectedProjectId: "",
+    dateRange: "all",
+    searchQuery: "",
+    now: NOW,
+  });
+
+  assert.equal(bundle.overdueTaskList[0]?.assignedTo, "Priya Nair");
+  assert.equal(bundle.assigneeProductivity[0]?.assignee, "Priya Nair");
+  assert.equal(bundle.assigneeProductivity[0]?.isUnassigned, false);
+});
