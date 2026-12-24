@@ -7,11 +7,20 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from dotenv import load_dotenv
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+from google.genai._gaos.errors.genaierror import GenAiError
 from pydantic import BaseModel, Field, field_validator
+
+try:
+    import httpx2
+except ImportError:  # pragma: no cover - installed with google-genai
+    httpx2 = None  # type: ignore[assignment]
 
 BACKEND_ENV_PATH = Path(__file__).resolve().parent / ".env"
 _LAST_ENV_MTIME: float | None = None
@@ -331,6 +340,82 @@ async def _call_openai(cfg: ResolvedProviderConfig, user_prompt: str) -> str:
         raise AIProviderExecutionError("Unexpected response structure from OpenAI API.") from exc
 
 
+def normalize_gemini_model_id(model: str | None) -> str:
+    cleaned = (model or "").strip().removeprefix("models/").strip()
+    return cleaned or DEFAULT_MODELS["gemini"]
+
+
+def create_gemini_client(*, api_key: str, timeout_ms: int = 60_000) -> genai.Client:
+    """Initialize the official Google Gen AI SDK client with explicit request timeout."""
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(timeout=timeout_ms),
+    )
+
+
+def gemini_network_exceptions() -> tuple[type[BaseException], ...]:
+    if httpx2 is not None:
+        return (httpx.HTTPError, httpx2.HTTPError, OSError, TimeoutError)
+    return (httpx.HTTPError, OSError, TimeoutError)
+
+
+def extract_gemini_error_details(exc: BaseException) -> tuple[int | None, str]:
+    """Extract safe HTTP status code and detail message from google-genai errors."""
+    status_code: Any = None
+    message = ""
+    if isinstance(exc, GenAiError):
+        status_code = getattr(exc, "status_code", None)
+        data = getattr(exc, "data", None)
+        err_obj = getattr(data, "error", None) if data is not None else None
+        message = (
+            str(getattr(err_obj, "message", "") or "").strip()
+            or str(getattr(exc, "message", "") or "").strip()
+            or str(exc).strip()
+        )
+    elif isinstance(exc, genai_errors.APIError):
+        status_code = getattr(exc, "code", None)
+        message = (
+            str(getattr(exc, "message", "") or "").strip() or str(exc).strip()
+        )
+    else:
+        message = str(exc).strip()
+
+    parsed_code = status_code if isinstance(status_code, int) else None
+    return parsed_code, message
+
+
+def extract_gemini_interaction_text(interaction: Any) -> str:
+    """Extract response text from a Google Gen AI Interaction or its model_output steps."""
+    status_val = str(getattr(interaction, "status", "") or "").strip().lower()
+    if status_val == "failed":
+        errs = getattr(interaction, "errors", None) or []
+        err_msg = ""
+        if isinstance(errs, list) and errs:
+            first = errs[0]
+            err_msg = str(
+                getattr(first, "message", None) or (first.get("message") if isinstance(first, dict) else "") or ""
+            ).strip()
+        suffix = f": {err_msg}" if err_msg else ""
+        raise ValueError(f"Gemini interaction failed{suffix}")
+
+    output_text = getattr(interaction, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+
+    chunks: list[str] = []
+    for step in getattr(interaction, "steps", None) or []:
+        if getattr(step, "type", None) != "model_output":
+            continue
+        for part in getattr(step, "content", None) or []:
+            if getattr(part, "type", None) == "text":
+                text_val = getattr(part, "text", None)
+                if isinstance(text_val, str) and text_val.strip():
+                    chunks.append(text_val)
+    if chunks:
+        return "\n".join(chunks)
+    raise ValueError("No text output returned from Gemini interaction.")
+
+
 async def call_gemini_json(
     cfg: ResolvedProviderConfig,
     *,
@@ -338,70 +423,49 @@ async def call_gemini_json(
     user_prompt: str,
     thinking_level: str = "LOW",
 ) -> str:
-    """Call Gemini generateContent and extract non-thought JSON text."""
-    model_id = cfg.model.removeprefix("models/").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+    """Call Gemini Interactions API via Google Gen AI SDK and extract JSON text."""
+    model_id = normalize_gemini_model_id(cfg.model)
+    normalized_thinking = (thinking_level or "low").strip().lower()
+    if normalized_thinking not in ("minimal", "low", "medium", "high", "xhigh"):
+        normalized_thinking = "low"
 
-    generation_config: dict[str, object] = {
-        "temperature": 0.1,
-        "responseMimeType": "application/json",
+    create_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "system_instruction": system_prompt,
+        "input": user_prompt,
+        "response_format": {"type": "text", "mime_type": "application/json"},
+        "store": False,
     }
     if model_id.startswith("gemini-3"):
-        # Gemini 3.x uses thinkingLevel (replacing deprecated thinkingBudget).
-        generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
+        create_kwargs["generation_config"] = {"thinking_level": normalized_thinking}
 
-    resp: httpx.Response | None = None
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        for attempt in range(3):
-            resp = await client.post(
-                url,
-                headers={
-                    "x-goog-api-key": cfg.api_key,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "generationConfig": generation_config,
-                },
-            )
-            if resp.status_code not in (429, 503) or attempt == 2:
-                break
-            await asyncio.sleep(1.0 * (attempt + 1))
-
-    assert resp is not None
-    if resp.status_code >= 400:
-        detail_msg = ""
-        try:
-            err_body = resp.json()
-            if isinstance(err_body, dict) and isinstance(err_body.get("error"), dict):
-                detail_msg = str(err_body["error"].get("message") or "").strip()
-        except Exception:
-            detail_msg = ""
-        suffix = f": {detail_msg}" if detail_msg else ""
-        raise AIProviderExecutionError(
-            f"Gemini API returned HTTP {resp.status_code}{suffix}"
-        )
-
-    data = resp.json()
+    client = create_gemini_client(api_key=cfg.api_key, timeout_ms=60_000)
+    interaction: Any = None
     try:
-        parts = data["candidates"][0]["content"]["parts"]
-        text_chunks = [
-            part["text"]
-            for part in parts
-            if isinstance(part, dict)
-            and not part.get("thought")
-            and isinstance(part.get("text"), str)
-        ]
-        if not text_chunks:
-            text_chunks = [
-                part["text"]
-                for part in parts
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
-            ]
-        if not text_chunks:
-            raise ValueError("No text parts returned")
-        return "\n".join(text_chunks)
+        async with client.aio as aclient:
+            for attempt in range(3):
+                try:
+                    interaction = await aclient.interactions.create(**create_kwargs)
+                    break
+                except (genai_errors.APIError, GenAiError) as exc:
+                    status_code, detail_msg = extract_gemini_error_details(exc)
+                    if status_code in (429, 503) and attempt < 2:
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    suffix = f": {detail_msg}" if detail_msg else ""
+                    status_label = status_code if status_code is not None else "error"
+                    raise AIProviderExecutionError(
+                        f"Gemini API returned HTTP {status_label}{suffix}"
+                    ) from exc
+    except AIProviderExecutionError:
+        raise
+    except gemini_network_exceptions() as exc:
+        raise AIProviderExecutionError(
+            "Network error communicating with Gemini AI provider."
+        ) from exc
+
+    try:
+        return extract_gemini_interaction_text(interaction)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise AIProviderExecutionError("Unexpected response structure from Gemini API.") from exc
 

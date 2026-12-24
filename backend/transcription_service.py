@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import os
 import shutil
 import tempfile
@@ -10,12 +11,21 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+from google.genai._gaos.errors.genaierror import GenAiError
 from pydantic import BaseModel, Field
 
 from ai_intelligence import (
     AIProviderExecutionError,
+    DEFAULT_MODELS,
     ResolvedProviderConfig,
     _extract_json_payload,
+    create_gemini_client,
+    extract_gemini_error_details,
+    extract_gemini_interaction_text,
+    gemini_network_exceptions,
+    normalize_gemini_model_id,
     resolve_ai_provider,
 )
 from project_assistant import _fetch_postgrest_table
@@ -168,7 +178,9 @@ def _resolve_gemini_audio_config() -> ResolvedProviderConfig:
         os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
     ).strip()
     if gemini_key:
-        model = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+        model = normalize_gemini_model_id(
+            os.getenv("GEMINI_MODEL") or DEFAULT_MODELS["gemini"]
+        )
         return ResolvedProviderConfig(provider="gemini", model=model, api_key=gemini_key)
 
     raise TranscriptionProviderNotConfiguredError(
@@ -252,94 +264,59 @@ class BaseTranscriptionProvider(ABC):
 
 
 class GeminiTranscriptionProvider(BaseTranscriptionProvider):
-    """Audio transcription powered by the configured Gemini multimodal API."""
+    """Audio transcription powered by the Google Gen AI SDK Interactions API."""
 
     def __init__(self, cfg: ResolvedProviderConfig) -> None:
         self.cfg = cfg
 
+    @staticmethod
+    def _interactions_audio_mime(mime_type: str) -> str:
+        if mime_type == "audio/mp4":
+            return "audio/m4a"
+        return mime_type
+
     async def _upload_via_files_api(
         self,
-        client: httpx.AsyncClient,
+        aclient: Any,
         *,
         audio_bytes: bytes,
         mime_type: str,
     ) -> tuple[str, str]:
-        """Upload large audio via Gemini resumable Files API and return (file_uri, file_name)."""
-        start_resp = await client.post(
-            "https://generativelanguage.googleapis.com/upload/v1beta/files",
-            headers={
-                "x-goog-api-key": self.cfg.api_key,
-                "X-Goog-Upload-Protocol": "resumable",
-                "X-Goog-Upload-Command": "start",
-                "X-Goog-Upload-Header-Content-Length": str(len(audio_bytes)),
-                "X-Goog-Upload-Header-Content-Type": mime_type,
-                "Content-Type": "application/json",
-            },
-            json={"file": {"display_name": "meeting-audio"}},
+        """Upload large audio via Google Gen AI Files API and return (file_uri, file_name)."""
+        uploaded = await aclient.files.upload(
+            file=io.BytesIO(audio_bytes),
+            config=genai_types.UploadFileConfig(
+                mime_type=mime_type,
+                display_name="meeting-audio",
+            ),
         )
-        if start_resp.status_code >= 400:
-            raise TranscriptionExecutionError(
-                f"Gemini Files upload initialization failed (HTTP {start_resp.status_code})."
-            )
-
-        upload_url = start_resp.headers.get("x-goog-upload-url")
-        if not upload_url:
-            raise TranscriptionExecutionError(
-                "Gemini Files API did not return an upload URL."
-            )
-
-        finish_resp = await client.post(
-            upload_url,
-            headers={
-                "Content-Length": str(len(audio_bytes)),
-                "X-Goog-Upload-Offset": "0",
-                "X-Goog-Upload-Command": "upload, finalize",
-            },
-            content=audio_bytes,
-        )
-        if finish_resp.status_code >= 400:
-            raise TranscriptionExecutionError(
-                f"Gemini audio file upload failed (HTTP {finish_resp.status_code})."
-            )
-
-        info = finish_resp.json().get("file") or {}
-        file_uri = str(info.get("uri") or "")
-        file_name = str(info.get("name") or "")
+        file_uri = str(getattr(uploaded, "uri", "") or "")
+        file_name = str(getattr(uploaded, "name", "") or "")
         if not file_uri:
             raise TranscriptionExecutionError(
                 "Gemini Files API did not return a file URI."
             )
 
-        # Wait briefly if file state is PROCESSING.
-        state = str(info.get("state") or "ACTIVE")
+        state = str(getattr(getattr(uploaded, "state", None), "name", None) or getattr(uploaded, "state", "") or "ACTIVE")
         attempts = 0
-        while state == "PROCESSING" and attempts < 10 and file_name:
+        while state.upper() == "PROCESSING" and attempts < 10 and file_name:
             await asyncio.sleep(1.0)
             attempts += 1
-            poll_resp = await client.get(
-                f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
-                headers={"x-goog-api-key": self.cfg.api_key},
-            )
-            if poll_resp.status_code == 200:
-                state = str(poll_resp.json().get("state") or "ACTIVE")
-                if state == "FAILED":
-                    raise TranscriptionExecutionError(
-                        "Gemini failed to process the uploaded audio file."
-                    )
+            polled = await aclient.files.get(name=file_name)
+            state = str(getattr(getattr(polled, "state", None), "name", None) or getattr(polled, "state", "") or "ACTIVE")
+            if state.upper() == "FAILED":
+                raise TranscriptionExecutionError(
+                    "Gemini failed to process the uploaded audio file."
+                )
 
         return file_uri, file_name
 
-    async def _delete_gemini_file(
-        self, client: httpx.AsyncClient, file_name: str
-    ) -> None:
+    async def _delete_gemini_file(self, aclient: Any, file_name: str) -> None:
         if not file_name:
             return
         try:
-            await client.delete(
-                f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
-                headers={"x-goog-api-key": self.cfg.api_key},
-            )
-        except httpx.HTTPError:
+            await aclient.files.delete(name=file_name)
+        except Exception:
             pass
 
     async def transcribe_audio(
@@ -350,8 +327,8 @@ class GeminiTranscriptionProvider(BaseTranscriptionProvider):
         language: str,
         meeting_title: str | None = None,
     ) -> AudioTranscriptionResult:
-        model_id = self.cfg.model.removeprefix("models/").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        model_id = normalize_gemini_model_id(self.cfg.model)
+        interactions_mime = self._interactions_audio_mime(mime_type)
 
         context_lines = [f"Expected primary language: {language}"]
         if meeting_title:
@@ -361,102 +338,78 @@ class GeminiTranscriptionProvider(BaseTranscriptionProvider):
             + "\nTranscribe this meeting recording accurately with timestamps."
         )
 
-        generation_config: dict[str, Any] = {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
+        create_kwargs: dict[str, Any] = {
+            "model": model_id,
+            "system_instruction": TRANSCRIPTION_SYSTEM_PROMPT,
+            "response_format": {"type": "text", "mime_type": "application/json"},
+            "store": False,
         }
         if model_id.startswith("gemini-3"):
-            generation_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            create_kwargs["generation_config"] = {"thinking_level": "low"}
 
         uploaded_file_name = ""
+        client = create_gemini_client(api_key=self.cfg.api_key, timeout_ms=180_000)
+        interaction: Any = None
         try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                if len(audio_bytes) <= INLINE_AUDIO_THRESHOLD_BYTES:
-                    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
-                    media_part: dict[str, Any] = {
-                        "inlineData": {"mimeType": mime_type, "data": b64_audio}
-                    }
-                else:
-                    file_uri, uploaded_file_name = await self._upload_via_files_api(
-                        client, audio_bytes=audio_bytes, mime_type=mime_type
-                    )
-                    media_part = {
-                        "fileData": {"mimeType": mime_type, "fileUri": file_uri}
-                    }
+            async with client.aio as aclient:
+                try:
+                    if len(audio_bytes) <= INLINE_AUDIO_THRESHOLD_BYTES:
+                        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+                        audio_part: dict[str, Any] = {
+                            "type": "audio",
+                            "data": b64_audio,
+                            "mime_type": interactions_mime,
+                        }
+                    else:
+                        file_uri, uploaded_file_name = await self._upload_via_files_api(
+                            aclient, audio_bytes=audio_bytes, mime_type=mime_type
+                        )
+                        audio_part = {
+                            "type": "audio",
+                            "uri": file_uri,
+                            "mime_type": interactions_mime,
+                        }
 
-                resp: httpx.Response | None = None
-                for attempt in range(3):
-                    resp = await client.post(
-                        url,
-                        headers={
-                            "x-goog-api-key": self.cfg.api_key,
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "systemInstruction": {
-                                "parts": [{"text": TRANSCRIPTION_SYSTEM_PROMPT}]
-                            },
-                            "contents": [
-                                {
-                                    "role": "user",
-                                    "parts": [{"text": prompt_text}, media_part],
-                                }
-                            ],
-                            "generationConfig": generation_config,
-                        },
-                    )
-                    if resp.status_code not in (429, 503) or attempt == 2:
-                        break
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                    create_kwargs["input"] = [
+                        {"type": "text", "text": prompt_text},
+                        audio_part,
+                    ]
 
-                assert resp is not None
-                if resp.status_code >= 400:
-                    detail_msg = ""
-                    try:
-                        err_body = resp.json()
-                        if isinstance(err_body, dict) and isinstance(
-                            err_body.get("error"), dict
-                        ):
-                            detail_msg = str(
-                                err_body["error"].get("message") or ""
-                            ).strip()
-                    except Exception:
-                        detail_msg = ""
+                    for attempt in range(3):
+                        try:
+                            interaction = await aclient.interactions.create(**create_kwargs)
+                            break
+                        except (genai_errors.APIError, GenAiError) as exc:
+                            status_code, detail_msg = extract_gemini_error_details(exc)
+                            if status_code in (429, 503) and attempt < 2:
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
+                            suffix = f": {detail_msg}" if detail_msg else ""
+                            status_label = status_code if status_code is not None else "error"
+                            raise TranscriptionExecutionError(
+                                f"Gemini transcription returned HTTP {status_label}{suffix}"
+                            ) from exc
+                except (genai_errors.APIError, GenAiError) as exc:
+                    status_code, detail_msg = extract_gemini_error_details(exc)
                     suffix = f": {detail_msg}" if detail_msg else ""
+                    status_label = status_code if status_code is not None else "error"
                     raise TranscriptionExecutionError(
-                        f"Gemini transcription returned HTTP {resp.status_code}{suffix}"
-                    )
-
-                data = resp.json()
-                if uploaded_file_name:
-                    await self._delete_gemini_file(client, uploaded_file_name)
-                    uploaded_file_name = ""
-        except httpx.HTTPError as exc:
+                        f"Gemini transcription returned HTTP {status_label}{suffix}"
+                    ) from exc
+                finally:
+                    if uploaded_file_name:
+                        await self._delete_gemini_file(aclient, uploaded_file_name)
+                        uploaded_file_name = ""
+        except TranscriptionExecutionError:
+            raise
+        except gemini_network_exceptions() as exc:
             raise TranscriptionExecutionError(
                 "Network error communicating with Gemini transcription service."
             ) from exc
-        finally:
-            if uploaded_file_name:
-                async with httpx.AsyncClient(timeout=15.0) as cleanup_client:
-                    await self._delete_gemini_file(cleanup_client, uploaded_file_name)
 
         try:
-            parts = data["candidates"][0]["content"]["parts"]
-            text_chunks = [
-                part["text"]
-                for part in parts
-                if isinstance(part, dict)
-                and not part.get("thought")
-                and isinstance(part.get("text"), str)
-            ]
-            if not text_chunks:
-                text_chunks = [
-                    part["text"]
-                    for part in parts
-                    if isinstance(part, dict) and isinstance(part.get("text"), str)
-                ]
-            raw_text = "\n".join(text_chunks)
-        except (KeyError, IndexError, TypeError) as exc:
+            raw_text = extract_gemini_interaction_text(interaction)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise TranscriptionExecutionError(
                 "Unexpected response structure from Gemini transcription service."
             ) from exc

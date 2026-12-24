@@ -1,30 +1,42 @@
 import io
+import os
 import unittest
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from fastapi import HTTPException
+from google.genai._gaos.errors.genaierror import GenAiError
 
+import ai_intelligence
 from ai_intelligence import (
     ActionItemExtraction,
+    AIProviderExecutionError,
     DecisionItem,
+    DEFAULT_MODELS,
     MeetingAnalysisOutput,
     ResolvedProviderConfig,
     RiskItem,
+    call_gemini_json,
 )
 from app import app
 import egress_service
 from test_egress_notifications_tasks import FakeSupabaseDB
+import transcription_service
 from transcription_service import (
     MAX_AUDIO_UPLOAD_BYTES,
     AudioTranscriptionResult,
     AudioValidationError,
+    GeminiTranscriptionProvider,
     TranscriptSegment,
     TranscriptionExecutionError,
+    TranscriptionProviderNotConfiguredError,
     extract_audio_from_mp4,
     format_segments_as_transcript,
+    get_transcription_provider,
+    get_voice_status,
     normalize_and_validate_audio,
 )
 
@@ -464,6 +476,238 @@ class VoiceTranscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             db.store["meeting_action_items"][0]["title"], "Update release notes"
         )
+
+
+class GeminiSDKAndConfigTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _build_fake_genai_client(
+        *,
+        create_side_effect=None,
+        create_return=None,
+        upload_return=None,
+    ):
+        aclient = MagicMock()
+        aclient.interactions = MagicMock()
+        aclient.interactions.create = AsyncMock(
+            side_effect=create_side_effect,
+            return_value=create_return,
+        )
+        aclient.files = MagicMock()
+        aclient.files.upload = AsyncMock(return_value=upload_return)
+        aclient.files.get = AsyncMock(return_value=SimpleNamespace(state="ACTIVE"))
+        aclient.files.delete = AsyncMock(return_value=None)
+
+        aio_ctx = MagicMock()
+        aio_ctx.__aenter__ = AsyncMock(return_value=aclient)
+        aio_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        client = MagicMock()
+        client.aio = aio_ctx
+        return client, aclient
+
+    def test_default_model_and_missing_configuration(self) -> None:
+        self.assertEqual(DEFAULT_MODELS["gemini"], "gemini-3.5-flash-lite")
+
+        missing_path = Path("nonexistent_backend_env_for_test.env")
+        with (
+            patch.object(ai_intelligence, "BACKEND_ENV_PATH", missing_path),
+            patch.dict(
+                os.environ,
+                {
+                    "AI_PROVIDER": "gemini",
+                    "GEMINI_API_KEY": "",
+                    "GOOGLE_API_KEY": "",
+                    "GEMINI_MODEL": "",
+                    "OPENAI_API_KEY": "",
+                    "ANTHROPIC_API_KEY": "",
+                },
+                clear=False,
+            ),
+        ):
+            status = get_voice_status()
+            self.assertFalse(status["configured"])
+            self.assertIsNone(status["model"])
+            with self.assertRaises(TranscriptionProviderNotConfiguredError):
+                get_transcription_provider()
+
+        with (
+            patch.object(ai_intelligence, "BACKEND_ENV_PATH", missing_path),
+            patch.dict(
+                os.environ,
+                {
+                    "AI_PROVIDER": "gemini",
+                    "GEMINI_API_KEY": "fake-key-for-test",
+                    "GEMINI_MODEL": "",
+                },
+                clear=False,
+            ),
+        ):
+            status = get_voice_status()
+            self.assertTrue(status["configured"])
+            self.assertEqual(status["provider"], "gemini")
+            self.assertEqual(status["model"], "gemini-3.5-flash-lite")
+
+    async def test_gemini_interactions_inline_audio_transcription_success(self) -> None:
+        fake_interaction = SimpleNamespace(
+            status="completed",
+            output_text=(
+                '{"full_text": "Hello team, deploy today.", '
+                '"speaker_identification_supported": true, '
+                '"segments": [{"start_time": "00:00", "end_time": "00:04", '
+                '"speaker": "Speaker 1", "text": "Hello team, deploy today."}]}'
+            ),
+            steps=[],
+        )
+        fake_client, fake_aclient = self._build_fake_genai_client(
+            create_return=fake_interaction
+        )
+        provider = GeminiTranscriptionProvider(
+            ResolvedProviderConfig(
+                provider="gemini",
+                model="models/gemini-3.5-flash-lite",
+                api_key="test-key",
+            )
+        )
+
+        with patch("transcription_service.create_gemini_client", return_value=fake_client):
+            result = await provider.transcribe_audio(
+                audio_bytes=_make_wav_bytes(),
+                mime_type="audio/mp4",
+                language="en-US",
+                meeting_title="Release Sync",
+            )
+
+        self.assertEqual(result.provider, "gemini")
+        self.assertEqual(result.model, "models/gemini-3.5-flash-lite")
+        self.assertEqual(result.word_count, 4)
+        self.assertTrue(result.speaker_identification_supported)
+        self.assertEqual(len(result.segments), 1)
+        self.assertEqual(result.segments[0].speaker, "Speaker 1")
+
+        call_kwargs = fake_aclient.interactions.create.await_args.kwargs
+        self.assertEqual(call_kwargs["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(call_kwargs["generation_config"], {"thinking_level": "low"})
+        self.assertEqual(
+            call_kwargs["response_format"],
+            {"type": "text", "mime_type": "application/json"},
+        )
+        self.assertFalse(call_kwargs["store"])
+        self.assertEqual(call_kwargs["input"][1]["type"], "audio")
+        self.assertEqual(call_kwargs["input"][1]["mime_type"], "audio/m4a")
+        self.assertIn("data", call_kwargs["input"][1])
+
+    async def test_gemini_interactions_large_audio_uses_files_api_and_cleans_up(self) -> None:
+        fake_uploaded = SimpleNamespace(
+            uri="https://generativelanguage.googleapis.com/v1beta/files/audio123",
+            name="files/audio123",
+            state="ACTIVE",
+        )
+        fake_interaction = SimpleNamespace(
+            status="completed",
+            output_text='{"full_text": "Large recording OK.", "speaker_identification_supported": false, "segments": [{"start_time": "00:00", "end_time": "00:03", "speaker": null, "text": "Large recording OK."}]}',
+            steps=[],
+        )
+        fake_client, fake_aclient = self._build_fake_genai_client(
+            create_return=fake_interaction,
+            upload_return=fake_uploaded,
+        )
+        provider = GeminiTranscriptionProvider(
+            ResolvedProviderConfig(
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                api_key="test-key",
+            )
+        )
+
+        with (
+            patch.object(transcription_service, "INLINE_AUDIO_THRESHOLD_BYTES", 10),
+            patch("transcription_service.create_gemini_client", return_value=fake_client),
+        ):
+            result = await provider.transcribe_audio(
+                audio_bytes=_make_wav_bytes(),
+                mime_type="audio/mpeg",
+                language="en-US",
+            )
+
+        self.assertEqual(result.full_text, "Large recording OK.")
+        fake_aclient.files.upload.assert_awaited_once()
+        fake_aclient.files.delete.assert_awaited_once_with(name="files/audio123")
+        audio_input = fake_aclient.interactions.create.await_args.kwargs["input"][1]
+        self.assertEqual(audio_input["uri"], fake_uploaded.uri)
+        self.assertEqual(audio_input["mime_type"], "audio/mpeg")
+
+    async def test_gemini_interactions_api_error_404_raises_execution_error(self) -> None:
+        raw_resp = httpx.Response(
+            404,
+            json={"error": {"message": "Model not found"}},
+        )
+        err = GenAiError("Model not found", raw_resp)
+        fake_client, fake_aclient = self._build_fake_genai_client(create_side_effect=err)
+        provider = GeminiTranscriptionProvider(
+            ResolvedProviderConfig(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                api_key="test-key",
+            )
+        )
+
+        with patch("transcription_service.create_gemini_client", return_value=fake_client):
+            with self.assertRaises(TranscriptionExecutionError) as ctx:
+                await provider.transcribe_audio(
+                    audio_bytes=_make_wav_bytes(),
+                    mime_type="audio/wav",
+                    language="en-US",
+                )
+
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertEqual(fake_aclient.interactions.create.await_count, 1)
+
+    async def test_call_gemini_json_supports_steps_fallback_and_errors(self) -> None:
+        step_interaction = SimpleNamespace(
+            status="completed",
+            output_text=None,
+            steps=[
+                SimpleNamespace(
+                    type="model_output",
+                    content=[SimpleNamespace(type="text", text='{"summary": "All good"}')],
+                )
+            ],
+        )
+        fake_client, fake_aclient = self._build_fake_genai_client(
+            create_return=step_interaction
+        )
+        cfg = ResolvedProviderConfig(
+            provider="gemini",
+            model="gemini-3.5-flash-lite",
+            api_key="test-key",
+        )
+
+        with patch("ai_intelligence.create_gemini_client", return_value=fake_client):
+            raw = await call_gemini_json(
+                cfg,
+                system_prompt="Return JSON.",
+                user_prompt="Summarize.",
+                thinking_level="LOW",
+            )
+
+        self.assertEqual(raw, '{"summary": "All good"}')
+        self.assertEqual(
+            fake_aclient.interactions.create.await_args.kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
+
+        raw_err_resp = httpx.Response(404, text="Not found")
+        err_client, _ = self._build_fake_genai_client(
+            create_side_effect=GenAiError("Model missing", raw_err_resp)
+        )
+        with patch("ai_intelligence.create_gemini_client", return_value=err_client):
+            with self.assertRaises(AIProviderExecutionError) as ctx:
+                await call_gemini_json(
+                    cfg,
+                    system_prompt="Return JSON.",
+                    user_prompt="Summarize.",
+                )
+        self.assertIn("HTTP 404", str(ctx.exception))
 
 
 if __name__ == "__main__":

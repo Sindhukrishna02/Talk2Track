@@ -449,7 +449,7 @@ class TestCollaborationAsync(unittest.IsolatedAsyncioTestCase):
             room_id="r1",
             analysis=analysis,
             provider="gemini",
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
         )
         self.assertIsNotNone(saved["insight"])
         self.assertEqual(len(saved["action_items"]), 1)
